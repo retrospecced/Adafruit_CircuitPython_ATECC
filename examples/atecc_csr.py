@@ -12,7 +12,8 @@ WAKE_CLK_FREQ = 100000
 
 # -- Enter your configuration below -- #
 
-# Lock the ATECC module when the code is run?
+# Lock the ATECC module when the code is run? This is PERMANENT: it can never be undone, and
+# the settings and slots of the chip stay as they are then.
 LOCK_ATECC = False
 # 2-letter country code
 MY_COUNTRY = "US"
@@ -35,7 +36,7 @@ GENERATE_PRIVATE_KEY = True
 i2c = busio.I2C(board.SCL, board.SDA, frequency=WAKE_CLK_FREQ)
 
 # Initialize a new atecc object
-atecc = ATECC(i2c)
+atecc = ATECC(i2c, allow_locks=LOCK_ATECC)
 
 print("ATECC Serial Number: ", atecc.serial_number)
 
@@ -45,8 +46,9 @@ if not atecc.locked:
     print("Writing default configuration to the device...")
     atecc.write_config(CFG_TLS)
     print("Wrote configuration, locking ATECC module...")
-    # Lock ATECC config, data, and otp zones
-    atecc.lock_all_zones()
+    # Lock ATECC config, but only if it is exactly CFG_TLS, then the data and otp zones
+    atecc.lock_config(CFG_TLS)
+    atecc.lock(1)
     print("ATECC locked!")
 
 print("Generating Certificate Signing Request...")

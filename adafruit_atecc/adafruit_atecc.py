@@ -44,71 +44,49 @@ Implementation Notes
 
 """
 
-import time
 from struct import pack
 
 # Since the board may or may not have access to the typing library we need
 # to have this in a try/except to enable type  hinting for the IDEs while
 # not breaking the runtime on the controller.
 try:
-    from typing import Any, Optional, Sized
-
-    from busio import I2C
+    from typing import Any, Optional
 except ImportError:
     pass
 
-from adafruit_binascii import hexlify, unhexlify
-from adafruit_bus_device.i2c_device import I2CDevice
+try:  # most boards have this built in, which saves RAM
+    from binascii import hexlify, unhexlify
+except ImportError:
+    from adafruit_binascii import hexlify, unhexlify
+
 from micropython import const
+
+# (ATECCProtectionError and the functions are here for programs that import them)
+from adafruit_atecc.adafruit_atecc_base import (  # noqa: F401
+    TEMP_KEY,
+    ATECCBase,
+    ATECCError,
+    ATECCProtectionError,
+    changes_chip,
+    key_slots,
+    locks_chip,
+)
 
 __version__ = "0.0.0+auto.0"
 __repo__ = "https://github.com/adafruit/Adafruit_CircuitPython_ATECC.git"
 
-
-def _convert_i2c_addr_to_atecc_addr(i2c_addr=0x60):
-    int(hex(i2c_addr), 16)
-    return i2c_addr << 1
-
-
-# Device Address
-_I2C_ADDR = 0x60
-_REG_ATECC_ADDR = _convert_i2c_addr_to_atecc_addr(i2c_addr=_I2C_ADDR)
-
-_REG_ATECC_DEVICE_ADDR = _REG_ATECC_ADDR >> 1
-
-# Version Registers
-_ATECC_508_VER = const(0x50)
-_ATECC_608_VER = const(0x60)
-
-# Clock constants
-_WAKE_CLK_FREQ = 100000  # slower clock speed
-_TWLO_TIME = 6e-5  # TWlo, in microseconds
-
-# Command Opcodes (9-1-3)
+# Command Opcodes (9-1-3), for `ATECC.execute`
 OP_COUNTER = const(0x24)
 OP_INFO = const(0x30)
 OP_NONCE = const(0x16)
 OP_RANDOM = const(0x1B)
+OP_READ = const(0x02)
 OP_SHA = const(0x47)
 OP_LOCK = const(0x17)
 OP_GEN_KEY = const(0x40)
 OP_SIGN = const(0x41)
 OP_WRITE = const(0x12)
 OP_ECDH = const(0x43)
-
-# Maximum execution times, in milliseconds (9-4)
-EXEC_TIME = {
-    OP_COUNTER: const(20),
-    OP_INFO: const(1),
-    OP_NONCE: const(7),
-    OP_RANDOM: const(23),
-    OP_SHA: const(47),
-    OP_LOCK: const(32),
-    OP_GEN_KEY: const(115),
-    OP_SIGN: const(70),
-    OP_WRITE: const(26),
-    OP_ECDH: const(80),
-}
 
 """
 Configuration Zone Bytes
@@ -121,7 +99,8 @@ Counter 0 (Bytes 52-59), Counter 1 (Bytes 60-67)
 Use Lock (Byte 68), Volatile Key Permission (Byte 69)
 Secure Boot (Bytes 70-71), KDF (Bytes 72-74)
 Reserved (Bytes 75-83), User Extra (Bytes 84-85)
-Lock Config (Bytes 86-89), Chip Options (Bytes 90-91)
+Lock Data and OTP (Byte 86), Lock Config (Byte 87)
+Slot Locked (Bytes 88-89), Chip Options (Bytes 90-91)
 X509 (Bytes 92-95), Key Config (Bytes 96-127)
 
 I2C Config
@@ -141,196 +120,171 @@ I2C Config
 
 """
 
-CFG_TLS = bytes(
-    bytearray(
-        unhexlify(
-            (
-                "01 23 00 00 00 00 50 00  00 00 00 00 00 c0 71 00"
-                "20 20 20 20 20 20 20 20  20 20 20 20 20 c0 00 55"
-                "00 83 20 87 20 87 20 87  2f 87 2f 8f 8f 9f 8f af"
-                "20 20 20 20 20 20 20 20  20 20 20 20 20 8f 00 00"
-                "00 00 00 00 00 00 00 00  00 00 00 00 20 20 20 20"
-                "20 20 20 20 20 20 20 20  20 af 8f ff ff ff ff 00"
-                "00 00 00 ff ff ff ff 00  20 20 20 20 20 20 20 20"
-                "20 20 20 20 20 00 00 00  ff ff ff ff ff ff ff ff"
-                "ff ff ff ff 20 20 20 20  20 20 20 20 20 20 20 20"
-                "20 ff ff ff ff 00 00 55  55 ff ff 00 00 00 00 00"
-                "00 33 20 20 20 20 20 20  20 20 20 20 20 20 20 00"
-                "33 00 33 00 33 00 33 00  1c 00 1c 00 1c 00 3c 00"
-                "3c 00 3c 00 3c 20 20 20  20 20 20 20 20 20 20 20"
-                "20 20 00 3c 00 3c 00 3c  00 1c 00"
-            ).replace(" ", "")
-        )
-    )
+# The same 128 bytes as ECCX08_DEFAULT_TLS_CONFIG in the ArduinoECCX08 library
+CFG_TLS = unhexlify(
+    "01230000000050000000000000c07100"  # serial number, revision (the chip has its own)
+    "c0005500832087208720872f872f8f8f"  # byte 16: I2C address, 20: SlotConfig
+    "9f8faf8f000000000000000000000000"
+    "0000af8fffffffff00000000ffffffff"  # byte 52: counters
+    "00000000ffffffffffffffffffffffff"
+    "ffffffff00005555ffff000000000000"  # byte 84: UserExtra, 86: locks, 88: SlotLocked
+    "330033003300330033001c001c001c00"  # KeyConfig
+    "3c003c003c003c003c003c003c001c00"
 )
 
-# Convert I2C address to config byte 16 and update CFG_TLS
-_CFG_BYTES_LIST = list(bytearray(CFG_TLS))
-_CFG_BYTE_16 = bytes(bytearray(unhexlify(hex(_I2C_ADDR << 1).replace("0x", ""))))
-_CFG_BYTES_LIST_MOD = _CFG_BYTES_LIST[0:16] + list(_CFG_BYTE_16) + _CFG_BYTES_LIST[17:]
-CFG_TLS = bytes(_CFG_BYTES_LIST_MOD)
+
+def check_slot(slot: int):
+    """Raises ValueError if this is not the number of a data slot."""
+    if not 0 <= slot <= 15:
+        raise ValueError("The slot must be 0 to 15")
 
 
-class ATECC:
+def slot_address(slot: int, block: int = 0, word: int = 0) -> int:
     """
-    CircuitPython interface for ATECCx08A Crypto Co-Processor Devices.
+    The address of a place in a data slot, for `ATECC.read` and `ATECC.write` with zone 2.
+
+    :param int slot: 0 to 15. Slots 0-7 hold 36 bytes, slot 8 416 bytes, slots 9-15 72 bytes.
+    :param int block: Which block of 32 bytes
+    :param int word: Which word of 4 bytes in the block, if only 4 bytes are used
+    """
+    check_slot(slot)
+    blocks = 2 if slot < 8 else 13 if slot == 8 else 3
+    if not (0 <= block < blocks and 0 <= word <= 7):
+        raise ValueError("The slot is not that long")
+    return block << 8 | slot << 3 | word
+
+
+class ATECC(ATECCBase):
+    """
+    CircuitPython interface for ATECCx08A Crypto Co-Processor Devices. The arguments, and the
+    protection against accidental locking, are described at
+    `adafruit_atecc.adafruit_atecc_base.ATECCBase`.
     """
 
-    def __init__(self, i2c_bus: I2C, address: int = _REG_ATECC_DEVICE_ADDR, debug: bool = False):
-        """
-        Initializes an ATECC device.
-
-        :param busio i2c_bus: I2C Bus object.
-        :param int address: Device address, defaults to _ATECC_DEVICE_ADDR.
-        :param bool debug: Library debugging enabled
-        """
-        self._debug = debug
-        self._i2cbuf = bytearray(12)
-        # don't probe, the device will NACK until woken up
-        self._wake_device = I2CDevice(i2c_bus, 0x00, probe=False)
-        self._i2c_device = I2CDevice(i2c_bus, address, probe=False)
-        if (self.version() >> 8) not in {_ATECC_508_VER, _ATECC_608_VER}:
-            raise RuntimeError("Failed to find 608 or 508 chip. Please check your wiring.")
-
-    def wakeup(self):
-        """Wakes up THE ATECC608A from sleep or idle modes."""
-        # This is a hack to generate the ATECC Wake condition, which is SDA
-        # held low for t > 60us (twlo). For an I2C clock freq of 100kHz, 8
-        # clock cycles will be 80us. This signal is generated by trying to
-        # address something at 0x00. It will fail, but the pattern should
-        # wake up the ATECC.
-        try:
-            with self._wake_device as i2c:
-                i2c.write(bytes([0x00]))
-        except Exception:
-            pass
-        time.sleep(0.001)
-
-    def idle(self):
-        """Puts the chip into idle mode
-        until wakeup is called.
-        """
-        self._i2cbuf[0] = 0x2
-        with self._i2c_device as i2c:
-            i2c.write(self._i2cbuf, end=1)
-        time.sleep(0.001)
-
-    def sleep(self):
-        """Puts the chip into low-power
-        sleep mode until wakeup is called.
-        """
-        self._i2cbuf[0] = 0x1
-        with self._i2c_device as i2c:
-            i2c.write(self._i2cbuf, end=1)
-        time.sleep(0.001)
+    # ---- information and settings -----------------------------------------------------------
 
     @property
     def locked(self):
         """Returns if the ATECC is locked."""
-        config = bytearray(4)
-        self._read(0x00, 0x15, config)
-        time.sleep(0.001)
+        config = self.read(0, 0x15)
         return config[2] == 0x0 and config[3] == 0x00
 
     @property
     def serial_number(self):
         """Returns the ATECC serial number."""
-        serial_num = bytearray(9)
-        # 4-byte reads only
-        temp_sn = bytearray(4)
-        # SN<0:3>
-        self._read(0, 0x00, temp_sn)
-        serial_num[0:4] = temp_sn
-        time.sleep(0.001)
-        # SN<4:8>
-        self._read(0, 0x02, temp_sn)
-        serial_num[4:8] = temp_sn
-        time.sleep(0.001)
-        # Append Rev
-        self._read(0, 0x03, temp_sn)
-        serial_num[8] = temp_sn[0]
-        time.sleep(0.001)
         # neaten up the serial for printing
-        serial_num = str(hexlify(serial_num), "utf-8")
-        serial_num = serial_num.upper()
-        return serial_num
+        return str(hexlify(self.serial_bytes), "utf-8").upper()
 
-    def version(self):
-        """Returns the ATECC608As revision number"""
-        self.wakeup()
-        self.idle()
-        vers = bytearray(4)
-        vers = self.info(0x00)
-        return (vers[2] << 8) | vers[3]
+    def write(self, zone: int, address: int, data: bytes, mac: bytes = b""):
+        """
+        Writes 4 or 32 bytes.
+
+        :param int zone: 0 = configuration, 1 = OTP, 2 = data; add 0x40 for encrypted data
+        :param int address: Number of the first word (4 bytes); see `slot_address` for slots
+        :param bytes data: 4 or 32 bytes
+        :param bytes mac: The 32 bytes that prove the right to do an encrypted write
+        """
+        if len(data) not in {4, 32}:
+            raise ValueError("Only 4 or 32-byte writes supported.")
+        zone |= 0x80 if len(data) == 32 else 0
+        self.execute(OP_WRITE, zone, address, bytes(data) + bytes(mac))
+
+    def config_differences(self, expected: bytes, config: Optional[bytes] = None) -> list:
+        """
+        Compares the configuration zone with 128 bytes. Returns the numbers of the bytes that
+        differ, without those that are different in every chip or change by themselves: the
+        first 16, the lock bytes (84-87) and, once the zone is locked, the counters (52-67).
+
+        :param bytes config: What `read_config` returned; without it, the zone is read now
+        """
+        if len(expected) != 128:
+            raise ValueError("The configuration must have 128 bytes")
+        if config is None:
+            config = self.read_config()
+        is_locked = config[87] != 0x55
+        return [
+            i
+            for i in range(16, 128)
+            if not (84 <= i <= 87 or (is_locked and 52 <= i <= 67)) and config[i] != expected[i]
+        ]
+
+    def write_config(self, data: bytearray):
+        """
+        Writes configuration data to the device's EEPROM, and checks it. This locks nothing,
+        but zeros in bytes 88 and 89 (SlotLocked) need ``allow_locks``.
+
+        :param bytearray data: Configuration data to-write, 128 bytes
+        """
+        if len(data) != 128:
+            raise ValueError("The configuration must have 128 bytes")
+        # Would it lock slots? Better stop now than in the middle.
+        self._check_allowed(OP_WRITE, 0, 22, data[88:92])
+        # First 16 bytes of data are skipped, not writable
+        for i in range(16, 128, 4):
+            if i == 84:
+                # can't write
+                continue
+            self.write(0, i // 4, data[i : i + 4])
+        wrong = self.config_differences(data)
+        if wrong:
+            raise ATECCError(f"These bytes are not right after writing: {wrong}")
+
+    # ---- locking: PERMANENT ---------------------------------------------------------------
+
+    def lock_config(self, expected: bytes):
+        """
+        Locks the configuration zone PERMANENTLY, but only if it holds the expected settings.
+        They are compared first. Then the chip gets the checksum of exactly the bytes that were
+        compared, and refuses to lock if its settings have changed since.
+
+        :param bytes expected: The 128 bytes that should be in the configuration zone
+        """
+        self._check_allowed(OP_LOCK, 0, 0)
+        config = self.read_config()
+        wrong = self.config_differences(expected, config)
+        if wrong:
+            raise ATECCError(f"Not locked: these configuration bytes differ: {wrong}")
+        self._lock_config(config)
+
+    def _lock_config(self, config: bytes):
+        self.execute(OP_LOCK, 0x00, self._at_crc(config))
+        if not self.config_locked:
+            raise ATECCError("Failed locking ATECC!")
+
+    def lock(self, zone: int):
+        """
+        Locks specific ATECC zones PERMANENTLY, whatever is in them at that moment.
+        ``allow_locks`` must be ``True``. Better use `lock_config` for the configuration zone.
+
+        :param int zone: ATECC zone to lock: 0 = configuration, 1 = data and OTP
+        """
+        self._check_allowed(OP_LOCK, 0, 0)
+        if zone == 0:
+            # with the checksum of what was read: the chip refuses if anything is different
+            self._lock_config(self.read_config())
+        elif zone == 1:
+            if not self.config_locked:
+                raise ATECCError("The configuration zone must be locked first")
+            self.execute(OP_LOCK, 0x81)
+            if not self.data_locked:
+                raise ATECCError("Failed locking ATECC!")
+        else:
+            raise ValueError("The zone must be 0 or 1")
 
     def lock_all_zones(self):
-        """Locks Config, Data and OTP Zones."""
+        """Locks Config, Data and OTP Zones PERMANENTLY. ``allow_locks`` must be ``True``."""
         self.lock(0)
         self.lock(1)
 
-    def lock(self, zone: int):
-        """Locks specific ATECC zones.
-        :param int zone: ATECC zone to lock.
+    def lock_slot(self, slot: int):
         """
-        self.wakeup()
-        self._send_command(0x17, 0x80 | zone, 0x0000)
-        time.sleep(EXEC_TIME[OP_LOCK] / 1000)
-        res = bytearray(1)
-        self._get_response(res)
-        assert res[0] == 0x00, "Failed locking ATECC!"
-        self.idle()
+        Locks one data slot PERMANENTLY: nobody can write to it any more. ``allow_locks``
+        must be ``True``, and the slot must be Lockable in its KeyConfig.
+        """
+        check_slot(slot)
+        self.execute(OP_LOCK, 0x02 | slot << 2)
 
-    def info(self, mode: int, param: Optional[Any] = None) -> bytearray:
-        """
-        Returns device state information
-
-        :param int mode: Mode encoding, see Table 9-26.
-        :param param: Optional parameter
-        :return: bytearray containing the response
-        """
-        self.wakeup()
-        if not param:
-            self._send_command(OP_INFO, mode)
-        else:
-            self._send_command(OP_INFO, mode, param)
-        time.sleep(EXEC_TIME[OP_INFO] / 1000)
-        info_out = bytearray(4)
-        self._get_response(info_out)
-        self.idle()
-        return info_out
-
-    def nonce(self, data: bytearray, mode: int = 0, zero: int = 0x0000) -> bytearray:
-        """
-        Generates a nonce by combining internally generated random number
-        with an input value.
-
-        :param bytearray data: Input value from system or external.
-        :param int mode: Controls the internal RNG and seed mechanism.
-        :param int zero: Param2, see Table 9-35.
-        :return: bytearray containing the calculated nonce
-        """
-        self.wakeup()
-        if mode in {0x00, 0x01}:
-            if zero == 0x00:
-                assert len(data) == 20, "Data value must be 20 bytes long."
-            self._send_command(OP_NONCE, mode, zero, data)
-            # nonce returns 32 bytes
-            calculated_nonce = bytearray(32)
-        elif mode == 0x03:
-            # Operating in Nonce pass-through mode
-            assert len(data) == 32, "Data value must be 32 bytes long."
-            self._send_command(OP_NONCE, mode, zero, data)
-            # nonce returns 1 byte
-            calculated_nonce = bytearray(1)
-        else:
-            raise RuntimeError("Invalid mode specified!")
-        time.sleep(EXEC_TIME[OP_NONCE] / 1000)
-        self._get_response(calculated_nonce)
-        time.sleep(1 / 1000)
-        if mode == 0x03:
-            assert calculated_nonce[0] == 0x00, "Incorrectly calculated nonce in pass-thru mode"
-        self.idle()
-        return calculated_nonce
+    # ---- random numbers and counters ------------------------------------------------------
 
     def counter(self, counter: int = 0, increment_counter: bool = True) -> bytearray:
         """
@@ -338,164 +292,112 @@ class ATECC:
         counters located on the device within the configuration zone.
         The maximum value that the counter may have is 2,097,151.
 
-        :param int counter: Device's counter to increment.
-        :param bool increment_counter: Increments the value of the counter specified.
+        :param int counter: Device's counter to increment, 0 or 1.
+        :param bool increment_counter: Increments the value of the counter specified. This
+                                       can't be undone.
         :return: bytearray with the count
         """
-        counter = 0x00
-        self.wakeup()
-        if counter == 1:
-            counter = 0x01
-        if increment_counter:
-            self._send_command(OP_COUNTER, 0x01, counter)
-        else:
-            self._send_command(OP_COUNTER, 0x00, counter)
-        time.sleep(EXEC_TIME[OP_COUNTER] / 1000)
-        count = bytearray(4)
-        self._get_response(count)
-        self.idle()
-        return count
+        return self.execute(OP_COUNTER, 0x01 if increment_counter else 0x00, counter, size=4)
 
     def random(self, rnd_min: int = 0, rnd_max: int = 0) -> int:
         """
         Generates a random number for use by the system.
 
         :param int rnd_min: Minimum Random value to generate.
-        :param int rnd_max: Maximum random value to generate.
+        :param int rnd_max: Maximum random value to generate (not included).
         :return: Random integer
         """
-        if rnd_max:
-            rnd_min = 0
         if rnd_min >= rnd_max:
             return rnd_min
-        delta = rnd_max - rnd_min
-        r = bytearray(16)
-        r = self._random(r)
-        data = 0
-        for i in enumerate(r):
-            data += r[i[0]]
-        if data < 0:
-            data = -data
-        data %= delta
-        return data + rnd_min
+        return rnd_min + int.from_bytes(self.random_bytes(16), "big") % (rnd_max - rnd_min)
 
-    def _random(self, data: bytearray) -> bytearray:
+    def random_bytes(self, count: int) -> bytearray:
         """
-        Initializes the random number generator and returns.
-
-        :param bytearray data: Response buffer.
-        :return: bytearray
+        Random bytes from the chip. They are NOT random until the configuration zone is
+        locked: before that, the chip always sends FF FF 00 00.
         """
-        self.wakeup()
-        data_len = len(data)
-        while data_len:
-            self._send_command(OP_RANDOM, 0x00, 0x0000)
-            time.sleep(EXEC_TIME[OP_RANDOM] / 1000)
-            resp = bytearray(32)
-            self._get_response(resp)
-            copy_len = min(32, data_len)
-            data = resp[0:copy_len]
-            data_len -= copy_len
-        self.idle()
-        return data
+        result = bytearray()
+        while len(result) < count:
+            result += self.execute(OP_RANDOM, size=32)
+        return result[:count]
 
-    # SHA-256 Commands
+    # ---- SHA-256 Commands -----------------------------------------------------------------
+
     def sha_start(self) -> bytearray:
         """
         Initializes the SHA-256 calculation engine
         and the SHA context in memory.
         This method MUST be called before sha_update or sha_digest
         """
-        self.wakeup()
-        self._send_command(OP_SHA, 0x00)
-        time.sleep(EXEC_TIME[OP_SHA] / 1000)
-        status = bytearray(1)
-        self._get_response(status)
-        assert status[0] == 0x00, "Error during sha_start."
-        self.idle()
-        return status
+        self._sha_rest = b""
+        return self.execute(OP_SHA, 0x00)
 
     def sha_update(self, message: bytes) -> bytearray:
         """
         Appends bytes to the message. Can be repeatedly called.
 
-        :param bytes message: Up to 64 bytes of data to be included
-                                into the hash operation.
+        :param bytes message: Any number of bytes. The chip only takes blocks of 64 here;
+                              the rest is kept until there is more, or for sha_digest.
         :return: bytearray containing the status
         """
-        self.wakeup()
-        self._send_command(OP_SHA, 0x01, 64, message)
-        time.sleep(EXEC_TIME[OP_SHA] / 1000)
-        status = bytearray(1)
-        self._get_response(status)
-        assert status[0] == 0x00, "Error during SHA Update"
-        self.idle()
-        return status
+        message = self._sha_rest + bytes(message)
+        whole = len(message) // 64 * 64
+        for i in range(0, whole, 64):
+            self.execute(OP_SHA, 0x01, 64, message[i : i + 64])
+        self._sha_rest = message[whole:]
+        return bytearray(1)
 
-    def sha_digest(self, message: bytearray = None) -> bytearray:
+    def sha_digest(self, message: bytearray = None, mode: int = 0x02) -> bytearray:
         """
         Returns the digest of the data passed to the
         sha_update method so far.
 
-        :param bytearray message: Up to 64 bytes of data to be included
-                                    into the hash operation.
+        :param bytearray message: More data to be included into the hash operation.
+        :param int mode: Where an ATECC608 puts the digest too: 0x02 = into TempKey, ready
+                         for `sign`, 0x42 = Message Digest Buffer, 0xC2 = nowhere else
         :return: bytearray containing the digest
         """
-        if not hasattr(message, "append") and message is not None:
+        if isinstance(message, int):
             message = pack("B", message)
-        self.wakeup()
-        # Include optional message
         if message:
-            self._send_command(OP_SHA, 0x02, len(message), message)
-        else:
-            self._send_command(OP_SHA, 0x02)
-        time.sleep(EXEC_TIME[OP_SHA] / 1000)
-        digest = bytearray(32)
-        self._get_response(digest)
-        assert len(digest) == 32, "SHA response length does not match expected length."
-        self.idle()
-        return digest
+            self.sha_update(message)
+        rest, self._sha_rest = self._sha_rest, b""
+        return self.execute(OP_SHA, mode, len(rest), rest, 32)
+
+    # ---- slots and ECC keys ---------------------------------------------------------------
+
+    def write_slot(self, slot: int, data: bytes, block: int = 0, word: int = 0):
+        """
+        Writes 32 bytes (one block) or 4 bytes (one word) into data slot 0-15, unencrypted.
+        This locks nothing. The chip refuses it until its configuration zone is locked, and
+        after the data zone is locked it depends on SlotConfig.
+        """
+        self.write(2, slot_address(slot, block, word), data)
 
     def ecdh(self, slot_num: int, public_key: bytearray, mode: int = 0x0C) -> bytearray:
         """
         Performs ECDH key agreement operation.
-        :param int slot_num: ECC slot (0-4) containing private key.
+        :param int slot_num: ECC slot containing private key.
         :param bytearray public_key: 64-byte public key (X||Y).
-        :param int mode: Mode parameter, defaults to 0x0C.
-        :return: bytearray containing the shared secret
+        :param int mode: Mode parameter, defaults to 0x0C. An ATECC508 needs 0x00.
+        :return: bytearray containing the shared secret, 32 bytes. If there are 64, ChipOptions
+                 demands encryption; see `adafruit_atecc_host.io_decrypt`.
         """
-
         assert len(public_key) == 64, "Public key must be 64 bytes (X||Y)"
-
-        self.wakeup()
-        # Send ECDH command (opcode 0x43)
-        self._send_command(OP_ECDH, mode, slot_num, public_key)
-        time.sleep(EXEC_TIME[OP_ECDH] / 1000)
-
-        response = bytearray(32)  # shared secret
-        self._get_response(response)
-        self.idle()
-        return response
+        return self.execute(OP_ECDH, mode, slot_num, public_key, {1, 32, 64})
 
     def gen_key(self, key: bytearray, slot_num: int, private_key: bool = False) -> bytearray:
         """
         Generates a private or public key.
 
         :param key: Buffer to put the key into
-        :param int slot_num: ECC slot (from 0 to 4).
-        :param bool private_key: Generates a private key if true.
-        :return: The requested key
+        :param int slot_num: ECC slot.
+        :param bool private_key: Generates a private key if true. The key that was in the
+                                 slot is lost.
+        :return: The public key
         """
-        assert 0 <= slot_num <= 4, "Provided slot must be between 0 and 4."
-        self.wakeup()
-        if private_key:
-            self._send_command(OP_GEN_KEY, 0x04, slot_num)
-        else:
-            self._send_command(OP_GEN_KEY, 0x00, slot_num)
-        time.sleep(EXEC_TIME[OP_GEN_KEY] / 1000)
-        self._get_response(key)
-        time.sleep(0.001)
-        self.idle()
+        check_slot(slot_num)
+        key[:] = self.execute(OP_GEN_KEY, 0x04 if private_key else 0x00, slot_num, size=64)
         return key
 
     def ecdsa_sign(self, slot: int, message: bytearray) -> bytearray:
@@ -503,159 +405,20 @@ class ATECC:
         Generates and returns a signature using the ECDSA algorithm.
 
         :param int slot: Which ECC slot to use.
-        :param bytearray message: Message to be signed.
+        :param bytearray message: Message to be signed: a digest of 32 bytes.
         :return: bytearray containing the signature
         """
         # Load the message digest into TempKey using Nonce (9.1.8)
         self.nonce(message, 0x03)
         # Generate and return a signature
-        sig = bytearray(64)
-        sig = self.sign(slot)
-        return sig
+        return self.sign(slot)
 
     def sign(self, slot_id: int) -> bytearray:
         """
-        Performs ECDSA signature calculation with key in provided slot.
+        Performs ECDSA signature calculation with key in provided slot, of the digest that is
+        in TempKey.
 
         :param int slot_id: ECC slot containing key for use with signature.
         :return: bytearray containing the signature
         """
-        self.wakeup()
-        self._send_command(0x41, 0x80, slot_id)
-        time.sleep(EXEC_TIME[OP_SIGN] / 1000)
-        signature = bytearray(64)
-        self._get_response(signature)
-        self.idle()
-        return signature
-
-    def write_config(self, data: bytearray):
-        """
-        Writes configuration data to the device's EEPROM.
-
-        :param bytearray data: Configuration data to-write
-        """
-        # First 16 bytes of data are skipped, not writable
-        for i in range(16, 128, 4):
-            if i == 84:
-                # can't write
-                continue
-            self._write(0, i // 4, data[i : i + 4])
-
-    def _write(self, zone: Any, address: int, buffer: bytearray):
-        """
-        Writes to the I2C
-
-        :param Any zone: Zone to send to
-        :param int address: The address to send to
-        :param bytearray buffer: The buffer to send
-        """
-        self.wakeup()
-        if len(buffer) not in {4, 32}:
-            raise RuntimeError("Only 4 or 32-byte writes supported.")
-        if len(buffer) == 32:
-            zone |= 0x80
-        self._send_command(0x12, zone, address, buffer)
-        time.sleep(26 / 1000)
-        status = bytearray(1)
-        self._get_response(status)
-        self.idle()
-
-    def _read(self, zone: int, address: int, buffer: bytearray):
-        """
-        Reads from the I2C
-
-        :param int zone: Zone to read from
-        :param int address: The address to read from
-        :param bytearray buffer: The buffer to read to
-        """
-        self.wakeup()
-        if len(buffer) not in {4, 32}:
-            raise RuntimeError("Only 4 and 32 byte reads supported")
-        if len(buffer) == 32:
-            zone |= 0x80
-        self._send_command(2, zone, address)
-        time.sleep(0.005)
-        self._get_response(buffer)
-        time.sleep(0.001)
-        self.idle()
-
-    def _send_command(self, opcode: int, param_1: int, param_2: int = 0x00, data: Sized = ""):
-        """
-        Sends a security command packet over i2c.
-
-        :param byte opcode: The command Opcode
-        :param byte param_1: The first parameter
-        :param byte param_2: The second parameter, can be two bytes.
-        :param byte param_3 data: Optional remaining input data.
-        """
-        # assembling command packet
-        command_packet = bytearray(8 + len(data))
-        # word address
-        command_packet[0] = 0x03
-        # i/o group: count
-        command_packet[1] = len(command_packet) - 1  # count
-        # security command packets
-        command_packet[2] = opcode
-        command_packet[3] = param_1
-        command_packet[4] = param_2 & 0xFF
-        command_packet[5] = param_2 >> 8
-        for i, cmd in enumerate(data):
-            command_packet[6 + i] = cmd
-        if self._debug:
-            print("Command Packet Sz: ", len(command_packet))
-            print("\tSending:", [hex(i) for i in command_packet])
-        # Checksum, CRC16 verification
-        crc = self._at_crc(command_packet[1:-2])
-        command_packet[-1] = crc >> 8
-        command_packet[-2] = crc & 0xFF
-
-        self.wakeup()
-        with self._i2c_device as i2c:
-            i2c.write(command_packet)
-        # small sleep
-        time.sleep(0.001)
-
-    def _get_response(self, buf: Sized, length: int = None, retries: int = 20) -> int:
-        self.wakeup()
-        if length is None:
-            length = len(buf)
-        response = bytearray(length + 3)  # 1 byte header, 2 bytes CRC, len bytes data
-        with self._i2c_device as i2c:
-            for _ in range(retries):
-                try:
-                    i2c.readinto(response)
-                    break
-                except OSError:
-                    pass
-            else:
-                raise RuntimeError("Failed to read data from chip")
-        if self._debug:
-            print("\tReceived: ", [hex(i) for i in response])
-        crc = response[-2] | (response[-1] << 8)
-        crc2 = self._at_crc(response[0:-2])
-        if crc != crc2:
-            raise RuntimeError("CRC Mismatch")
-        for i in range(length):
-            buf[i] = response[i + 1]
-        return response[1]
-
-    @staticmethod
-    def _at_crc(data: Sized, length: int = None) -> int:
-        if length is None:
-            length = len(data)
-        if not data or not length:
-            return 0
-        polynom = 0x8005
-        crc = 0x0
-        for b in data:
-            for shift in range(8):
-                data_bit = 0
-                if b & (1 << shift):
-                    data_bit = 1
-                crc_bit = (crc >> 15) & 0x1
-                crc <<= 1
-                crc &= 0xFFFF
-                if data_bit != crc_bit:
-                    crc ^= polynom
-                    crc &= 0xFFFF
-        return crc & 0xFFFF
+        return self.execute(OP_SIGN, 0x80, slot_id, size=64)

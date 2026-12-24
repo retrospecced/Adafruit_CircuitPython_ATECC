@@ -17,12 +17,14 @@ atecc = ATECC(i2c)
 
 print("ATECC Serial: ", atecc.serial_number)
 
-# Generate a random number with a maximum value of 1024
+# Generate a random number below 1024. It is always the same until the configuration of the
+# chip is locked.
 print("Random Value: ", atecc.random(rnd_max=1024))
 
 # Print out the value from one of the ATECC's counters
-# You should see this counter increase on every time the code.py runs.
-print("ATECC Counter #1 Value: ", atecc.counter(1, increment_counter=True))
+# With increment_counter=True it would increase every time the code.py runs. There is no way to
+# count down again, and the counter ends at 2,097,151.
+print("ATECC Counter #1 Value: ", atecc.counter(1, increment_counter=False))
 
 # Initialize the SHA256 calculation engine
 atecc.sha_start()

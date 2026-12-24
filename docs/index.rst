@@ -21,6 +21,11 @@ Table of Contents
     api
 
 .. toctree::
+    :caption: Tests
+
+    testing
+
+.. toctree::
     :caption: Tutorials
 
 
