@@ -66,6 +66,31 @@ Usage Example
 
 Examples of using this module are in examples folder.
 
+The functions are in several files, because boards with little RAM should only load what they need:
+
+* ``adafruit_atecc``: class ``ATECC`` with random numbers, SHA-256, HMAC, PBKDF2, ECDSA signatures,
+  ECDH, new keys, the configuration and locking (about 10 KB of RAM as ``.mpy`` file)
+* ``adafruit_atecc_commands``: class ``ATECCFull``, which adds all other commands of the
+  chips, and ``adafruit_atecc_host``: the calculations for the other side (about 9 KB more)
+* ``adafruit_atecc_aes``: AES-128 with CBC, CTR, CMAC and GCM (about 2 KB more)
+* ``adafruit_atecc_cert_util`` and ``adafruit_atecc_asn1``: certificate signing requests
+
+Protection against accidental locking
+=====================================
+
+Locking the configuration, the data or a slot of the chip can **never** be undone, and wrong
+settings make a chip useless. Therefore the library refuses to send any command that locks something,
+with ``ATECCProtectionError``, unless the program asks for it:
+
+.. code-block:: python
+
+    atecc = ATECC(i2c)                      # nothing can be locked
+    atecc = ATECC(i2c, allow_writes=False)  # nothing that is stored in the chip can change
+    atecc = ATECC(i2c, allow_locks=True)    # locking is possible
+
+``lock_config(expected)`` compares all settings first, and the chip checks a checksum of them once
+more before it locks.
+
 Documentation
 =============
 
