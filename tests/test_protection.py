@@ -116,6 +116,49 @@ class LockTest(NewChipTest):
         self.assert_refused(0x01, self.atecc.lock, 0)
         self.assertFalse(self.atecc.config_locked)
 
+    def lock_while_changing(self, place, moment):
+        """Calls lock_config; one byte of the settings changes right after one command."""
+        self.setUp()
+        self.atecc.allow_locks = True
+        settings = make_settings(self.sim)
+        self.atecc.write_config(settings)
+        handle, last = self.sim._packet, len(self.sim.log) + moment
+
+        def handle_and_change(packet):
+            handle(packet)
+            if len(self.sim.log) == last and not self.sim.config_locked:
+                self.sim.config[place] ^= 1
+
+        self.sim._packet = handle_and_change
+        try:
+            self.atecc.lock_config(settings)
+        except base.ATECCError:
+            self.assertFalse(self.sim.config_locked)
+        else:
+            self.assertEqual(self.sim.config[16:86], settings[16:86])
+            self.assertEqual(self.sim.config[88:], settings[88:])
+
+    def test_settings_change_while_locking(self):
+        """Whenever a setting changes, wrong settings are never locked."""
+        for place in (20, 40, 60, 70, 100):
+            for moment in range(1, 11):
+                with self.subTest(place=place, moment=moment):
+                    self.lock_while_changing(place, moment)
+
+    def test_counters_are_compared_before_the_lock(self):
+        """Later they count by themselves, but a wrong start would be there forever."""
+        self.atecc.allow_locks = True
+        settings = make_settings(self.sim)
+        self.atecc.write_config(settings)
+        self.sim.config[60] ^= 1
+        with self.assertRaisesRegex(base.ATECCError, r"\[60\]"):
+            self.atecc.lock_config(settings)
+        self.assertFalse(self.atecc.config_locked)
+        self.sim.config[60] ^= 1
+        self.atecc.lock_config(settings)
+        self.sim.config[60] ^= 1
+        self.assertEqual(self.atecc.config_differences(settings), [])
+
     def test_write_config_is_checked(self):
         settings = make_settings(self.sim)
         write_command = self.sim.COMMANDS[0x12]
@@ -170,21 +213,36 @@ class WriteTest(ChipTest):
         Sends every opcode with many modes to a chip, with and without the protection. Nothing
         that gets through may change the chip.
         """
+        self.every_command()
+
+    def test_every_command_limited_use(self):
+        """The same if the chip counts the uses of every key (LimitedUse)."""
+        for slot in range(16):
+            self.sim.config[20 + 2 * slot] |= 0x20
+        self.atecc = ATECCFull(self.sim, allow_writes=False)
+        self.every_command()
+
+    def every_command(self):
         self.atecc.allow_writes = False
         before = self.stored()
         for opcode in range(256):
             for mode in range(256):
-                for param_2 in (0, 3, 4, 8, 11, 0xFFFF):
-                    if base.changes_chip(opcode, mode, param_2):
+                for param_2 in (0, 3, 4, 8, 11, 14, 0xFFFF):
+                    try:
+                        self.atecc._check_allowed(opcode, mode, param_2)
+                    except base.ATECCProtectionError:
                         with self.assertRaises(base.ATECCProtectionError):
                             self.atecc._send_command(opcode, mode, param_2)
-                    elif opcode in self.sim.COMMANDS:
+                        continue
+                    self.assertFalse(base.changes_chip(opcode, mode, param_2))
+                    if opcode in self.sim.COMMANDS:
                         self.try_command(opcode, mode, param_2)
         self.assertEqual(self.stored(), before)
 
     def stored(self):
         sim = self.sim
-        return bytes(sim.config), [bytes(slot) for slot in sim.slots], bytes(sim.otp)
+        slots = [bytes(slot) for slot in sim.slots]
+        return bytes(sim.config), slots, bytes(sim.otp), list(sim.counters)
 
     def try_command(self, opcode, mode, param_2):
         """Runs the command in the chip, with all lengths of data that it could want."""
@@ -222,6 +280,69 @@ class WriteTest(ChipTest):
         self.assertEqual(len(atecc.gen_key(bytearray(64), 0)), 64)
         self.assertEqual(len(atecc.temp_private_key()), 64)
         self.assertEqual(len(atecc.hmac_sha256(4, b"x")), 32)
+
+    def test_limited_use(self):
+        """Slot 14 has LimitedUse: the chip counts every use of its key on counter 0."""
+        atecc = ATECCFull(self.sim, allow_writes=False)
+        data = bytes(32)
+        for function, *arguments in (
+            (atecc.hmac_sha256, 14, b"x"),
+            (atecc.hmac_sha256, 0x1E, b"x"),  # the chip only looks at 4 bits of the number
+            (atecc.pbkdf2_hmac_sha256, 14, b"salt", 3),
+            (atecc.mac, 0x00, 14, data),
+            (atecc.check_mac, 0x00, 14, data),
+            (atecc.authorize, 14, data),
+            (atecc.gen_dig, 2, 14),
+            (atecc.sign, 14),
+            (atecc.verify, data, bytes(64), 14),
+            (atecc.public_key_digest, 14),
+            (atecc.sha_public_key, 14),
+            (atecc.ecdh, 14, bytes(64)),
+            (atecc.kdf_hkdf, b"x", 14),
+            (atecc.aes_encrypt, bytes(16), 14),
+            (atecc.hmac, 0x04, 14),
+        ):
+            with self.subTest(function.__name__), self.assertRaises(base.ATECCProtectionError):
+                function(*arguments)
+        self.assertEqual(self.sim.counters, [0, 0])
+        # a slot number or a key in the RAM is not a use of the slot
+        self.assertEqual(len(atecc.hmac_sha256(b"key", b"x")), 32)
+        atecc.set_temp_key(data)
+        self.assertEqual(len(atecc.mac(0x06, 14, data)), 32)
+        self.assertEqual(self.sim.counters, [0, 0])
+        atecc.allow_writes = True
+        atecc.hmac_sha256(14, b"x")
+        self.assertEqual(self.sim.counters, [1, 0])
+
+    def test_limited_use_is_read_once(self):
+        """The settings are read at the start and not between commands, if they are locked."""
+        atecc = ATECCFull(self.sim, allow_writes=False)
+        self.sim.log.clear()
+        atecc.pbkdf2_hmac_sha256(4, b"salt", 5)
+        self.assertEqual({entry[0] for entry in self.sim.log}, {0x47})
+        self.assertEqual(len(self.sim.log), 10)
+
+
+class Write508Test(ChipTest):
+    is_508 = True
+    every_command = WriteTest.every_command
+    try_command = WriteTest.try_command
+    stored = WriteTest.stored
+    test_every_command = WriteTest.test_every_command_limited_use
+
+
+class ConfigChangeTest(NewChipTest):
+    def test_limited_use_changes(self):
+        """Settings that are not locked yet are not remembered."""
+        atecc = ATECCFull(self.sim, allow_writes=False)
+        self.assert_refused(0x0F, atecc.hmac_sha256, 14, b"x")
+        other = ATECCFull(self.sim, allow_locks=True)
+        settings = make_settings(self.sim)
+        other.write_config(settings)
+        other.lock_config(settings)
+        with self.assertRaises(base.ATECCProtectionError):
+            atecc.hmac_sha256(14, b"x")
+        self.assertEqual(self.sim.counters, [0, 0])
 
 
 if __name__ == "__main__":

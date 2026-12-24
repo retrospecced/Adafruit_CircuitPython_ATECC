@@ -151,8 +151,8 @@ class _Awake:
 def changes_chip(opcode: int, param_1: int, param_2: int) -> bool:
     """
     True if a command can change something that is stored in the chip. Commands that are not
-    known count as changing it. (Not included: using a key with LimitedUse in its SlotConfig
-    also counts one step on counter 0.)
+    known count as changing it. (Not included: the chip counts the uses of keys that have
+    LimitedUse in their SlotConfig; see `key_slots`.)
     """
     if opcode in _NEVER_STORE:
         return False
@@ -169,6 +169,35 @@ def changes_chip(opcode: int, param_1: int, param_2: int) -> bool:
     if opcode == _OP_SECURE_BOOT:
         return (param_1 & 0x07) == 0x07
     return True
+
+
+def key_slots(opcode: int, param_1: int, param_2: int) -> int:
+    """
+    The slots whose keys a command can use, one bit for each slot. This is only meant for the
+    commands that `changes_chip` lets through.
+    """
+    if opcode == _OP_SECURE_BOOT:
+        return 0xFFFF  # the number of the slot is in the configuration zone
+    kind = param_1 & 0x07
+    if opcode in {_OP_MAC, _OP_CHECK_MAC, _OP_AES}:
+        used = not kind & 0x02
+    elif opcode == _OP_ECDH:
+        used = not kind & 0x01
+    elif opcode == _OP_KDF:
+        used = kind & 0x03 == 0x02
+    elif opcode == _OP_GEN_DIG:
+        used = kind == 0x02
+    elif opcode == _OP_SHA:  # HMAC start, and the public key in a slot
+        used = kind in {0x03, 0x04}
+    elif opcode == _OP_VERIFY:
+        used = kind != 0x02
+    elif opcode == _OP_GEN_KEY:  # the digest of the public key in a slot
+        used = param_1 & 0x10
+    else:
+        used = opcode in {_OP_HMAC, _OP_SIGN}
+    if not used or (param_2 == TEMP_KEY and opcode in {_OP_SHA, _OP_AES}):
+        return 0
+    return 1 << (param_2 & 0x0F)  # the chip ignores the other bits
 
 
 def locks_chip(opcode: int, param_1: int, param_2: int, data: bytes = b"") -> bool:
@@ -195,7 +224,8 @@ class ATECCBase:
     passes a check in one place, just before it is sent, and commands that lock something are
     refused with `ATECCProtectionError` until the program sets ``allow_locks`` to ``True``.
     With ``allow_writes`` set to ``False`` the same goes for every command that can change
-    something in the chip: writes, new keys, counter steps and so on.
+    something in the chip: writes, new keys, counter steps and so on, and also for using a key
+    that has LimitedUse in its SlotConfig, because the chip counts that.
     """
 
     def __init__(
@@ -213,13 +243,16 @@ class ATECCBase:
         :param int address: Device address, defaults to _ATECC_DEVICE_ADDR.
         :param bool debug: Library debugging enabled. This prints every packet, with any
                            keys in it.
-        :param bool allow_writes: False = refuse everything that can change the chip
+        :param bool allow_writes: False = refuse everything that can change the chip. Better
+                                  do this here than later: SlotConfig is read right now, not
+                                  between two commands that belong together.
         :param bool allow_locks: True = commands that lock something PERMANENTLY are sent
         """
         self._debug = debug
         self.allow_writes = allow_writes
         self.allow_locks = allow_locks
         self.awake_blocks = 0  # how many `awake` blocks are active
+        self._limited = None  # what _limited_slots returns, once it can't change any more
         self._sha_rest = b""  # message bytes that do not fill a block of 64 yet
         self._i2cbuf = bytearray(1)
         # don't probe, the device will NACK until woken up
@@ -229,6 +262,10 @@ class ATECCBase:
         if chip not in {_ATECC_508_VER, _ATECC_608_VER}:
             raise RuntimeError("Failed to find 608 or 508 chip. Please check your wiring.")
         self._is_508 = chip == _ATECC_508_VER
+        if allow_writes is not True:
+            # Not later: in an ATECC508A, reading it erases TempKey and the SHA state, which the
+            # next command may need
+            self._limited_slots()
 
     # ---- power and commands ---------------------------------------------------------------
 
@@ -329,8 +366,30 @@ class ATECCBase:
         # "is not True": no other value switches the protection off by accident
         if self.allow_locks is not True and locks_chip(opcode, param_1, param_2, data):
             raise ATECCProtectionError("This is PERMANENT. Set allow_locks = True to do it.")
-        if self.allow_writes is not True and changes_chip(opcode, param_1, param_2):
+        if self.allow_writes is True:
+            return
+        if changes_chip(opcode, param_1, param_2):
             raise ATECCProtectionError("This changes the chip, but allow_writes is off.")
+        if self._limited != 0:  # 0 = no such keys, and that is locked
+            used = key_slots(opcode, param_1, param_2)
+            if used and used & self._limited_slots():
+                raise ATECCProtectionError("The chip counts this, but allow_writes is off.")
+
+    def _limited_slots(self) -> int:
+        """
+        One bit for every slot with LimitedUse in its SlotConfig. Every use of such a key counts
+        on counter 0, or for slot 15 of an ATECC508 clears a bit in LastKeyUse.
+        """
+        if self._limited is not None:
+            return self._limited
+        config = self.read_config()  # (this uses no key, so it does not come back here)
+        limited = 0
+        for slot in range(16):
+            if config[20 + 2 * slot] & 0x20:
+                limited |= 1 << slot
+        if config[87] != 0x55:  # locked: SlotConfig stays like this forever
+            self._limited = limited
+        return limited
 
     def _send_command(self, opcode: int, param_1: int, param_2: int = 0x00, data: bytes = b""):
         """
@@ -495,7 +554,10 @@ class ATECCBase:
 
         :param key: the PBKDF2 "password": the number of the slot holding it (0-15), or up
                     to 32 bytes, which are loaded into TempKey again for every round
+        :param int rounds: the number of iterations, at least 1
         """
+        if rounds < 1:  # the loop would return 32 zero bytes
+            raise ValueError("The rounds must be at least 1")
         for attempt in range(3):
             try:
                 message = bytes(salt) + b"\x00\x00\x00\x01"

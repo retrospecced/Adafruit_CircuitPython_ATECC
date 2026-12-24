@@ -60,13 +60,17 @@ class InfoTest(NewChipTest):
         for slot in range(5):
             self.assertEqual(self.sim.key_config(slot) & 0x1D, 0x11)
             self.assertEqual(self.sim.slot_config(slot) & 0x81, 0x81)
+        # nothing has moved: slots 8 to 14 are open, 15 is not, and both counters start at 0
+        self.assertEqual(base.CFG_TLS[36:52], bytes(14) + b"\xaf\x8f")
+        self.assertEqual(base.CFG_TLS[52:68], b"\xff\xff\xff\xff\0\0\0\0" * 2)
+        self.assertEqual(base.CFG_TLS[68:92], b"\xff" * 16 + b"\0\0\x55\x55\xff\xff\0\0")
 
     def test_all_crcs(self):
         """The table must give the same as the bit by bit calculation in sim_chip."""
         for length in (1, 2, 7, 150):
             for seed in range(20):
                 self.atecc.set_temp_key(hashlib.sha256(bytes([length, seed])).digest())
-        self.assertEqual(len(self.sim.log), 80 + 2)  # it answers nothing if a CRC is wrong
+        self.assertEqual(len(self.sim.log), 80 + 3)  # it answers nothing if a CRC is wrong
 
 
 class ErrorTest(ChipTest):
@@ -187,6 +191,14 @@ class ShaTest(ChipTest):
         self.sim.breaks = 3
         with self.assertRaises(base.ATECCError):
             self.atecc.pbkdf2_hmac_sha256(4, b"salt" * 20, 50)
+
+    def test_pbkdf2_needs_a_round(self):
+        """Without rounds, the result would be 32 zero bytes for every key and salt."""
+        self.sim.log.clear()
+        for rounds in (0, -1):
+            with self.assertRaises(ValueError):
+                self.atecc.pbkdf2_hmac_sha256(4, b"salt", rounds)
+        self.assertEqual(self.sim.log, [])  # the chip was not asked
 
     def test_pbkdf2_does_not_repeat_what_is_forbidden(self):
         self.sim.log.clear()

@@ -50,7 +50,7 @@ from struct import pack
 # to have this in a try/except to enable type  hinting for the IDEs while
 # not breaking the runtime on the controller.
 try:
-    from typing import Any
+    from typing import Any, Optional
 except ImportError:
     pass
 
@@ -61,13 +61,14 @@ except ImportError:
 
 from micropython import const
 
-# (ATECCProtectionError, changes_chip and locks_chip are here for programs that import them)
+# (ATECCProtectionError and the functions are here for programs that import them)
 from adafruit_atecc.adafruit_atecc_base import (  # noqa: F401
     TEMP_KEY,
     ATECCBase,
     ATECCError,
     ATECCProtectionError,
     changes_chip,
+    key_slots,
     locks_chip,
 )
 
@@ -124,8 +125,8 @@ CFG_TLS = unhexlify(
     "01230000000050000000000000c07100"  # serial number, revision (the chip has its own)
     "c0005500832087208720872f872f8f8f"  # byte 16: I2C address, 20: SlotConfig
     "9f8faf8f000000000000000000000000"
-    "00000000af8fffffffff00000000ffff"  # byte 52: counters
-    "ffff00000000ffffffffffffffffffff"
+    "0000af8fffffffff00000000ffffffff"  # byte 52: counters
+    "00000000ffffffffffffffffffffffff"
     "ffffffff00005555ffff000000000000"  # byte 84: UserExtra, 86: locks, 88: SlotLocked
     "330033003300330033001c001c001c00"  # KeyConfig
     "3c003c003c003c003c003c003c001c00"
@@ -188,19 +189,23 @@ class ATECC(ATECCBase):
         zone |= 0x80 if len(data) == 32 else 0
         self.execute(OP_WRITE, zone, address, bytes(data) + bytes(mac))
 
-    def config_differences(self, expected: bytes) -> list:
+    def config_differences(self, expected: bytes, config: Optional[bytes] = None) -> list:
         """
         Compares the configuration zone with 128 bytes. Returns the numbers of the bytes that
         differ, without those that are different in every chip or change by themselves: the
-        first 16, the counters (52-67) and the lock bytes (84-87).
+        first 16, the lock bytes (84-87) and, once the zone is locked, the counters (52-67).
+
+        :param bytes config: What `read_config` returned; without it, the zone is read now
         """
         if len(expected) != 128:
             raise ValueError("The configuration must have 128 bytes")
-        config = self.read_config()
+        if config is None:
+            config = self.read_config()
+        is_locked = config[87] != 0x55
         return [
             i
             for i in range(16, 128)
-            if not (52 <= i <= 67 or 84 <= i <= 87) and config[i] != expected[i]
+            if not (84 <= i <= 87 or (is_locked and 52 <= i <= 67)) and config[i] != expected[i]
         ]
 
     def write_config(self, data: bytearray):
@@ -229,37 +234,42 @@ class ATECC(ATECCBase):
     def lock_config(self, expected: bytes):
         """
         Locks the configuration zone PERMANENTLY, but only if it holds the expected settings.
-        They are compared first, and the chip checks a checksum of them once more.
+        They are compared first. Then the chip gets the checksum of exactly the bytes that were
+        compared, and refuses to lock if its settings have changed since.
 
         :param bytes expected: The 128 bytes that should be in the configuration zone
         """
         self._check_allowed(OP_LOCK, 0, 0)
-        wrong = self.config_differences(expected)
+        config = self.read_config()
+        wrong = self.config_differences(expected, config)
         if wrong:
             raise ATECCError(f"Not locked: these configuration bytes differ: {wrong}")
-        self.lock(0)
+        self._lock_config(config)
+
+    def _lock_config(self, config: bytes):
+        self.execute(OP_LOCK, 0x00, self._at_crc(config))
+        if not self.config_locked:
+            raise ATECCError("Failed locking ATECC!")
 
     def lock(self, zone: int):
         """
-        Locks specific ATECC zones PERMANENTLY. ``allow_locks`` must be ``True``. Better use
-        `lock_config` for the configuration zone.
+        Locks specific ATECC zones PERMANENTLY, whatever is in them at that moment.
+        ``allow_locks`` must be ``True``. Better use `lock_config` for the configuration zone.
 
         :param int zone: ATECC zone to lock: 0 = configuration, 1 = data and OTP
         """
         self._check_allowed(OP_LOCK, 0, 0)
         if zone == 0:
             # with the checksum of what was read: the chip refuses if anything is different
-            self.execute(OP_LOCK, 0x00, self._at_crc(self.read_config()))
-            is_locked = self.config_locked
+            self._lock_config(self.read_config())
         elif zone == 1:
             if not self.config_locked:
                 raise ATECCError("The configuration zone must be locked first")
             self.execute(OP_LOCK, 0x81)
-            is_locked = self.data_locked
+            if not self.data_locked:
+                raise ATECCError("Failed locking ATECC!")
         else:
             raise ValueError("The zone must be 0 or 1")
-        if not is_locked:
-            raise ATECCError("Failed locking ATECC!")
 
     def lock_all_zones(self):
         """Locks Config, Data and OTP Zones PERMANENTLY. ``allow_locks`` must be ``True``."""

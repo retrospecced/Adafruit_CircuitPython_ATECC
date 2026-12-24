@@ -162,6 +162,11 @@ class SimChip:
             need(opcode != 0x11 or self.is_508, PARSE)
             need(opcode not in {0x51, 0x56, 0x77, 0x80} or not self.is_508, PARSE)
             answer = self.COMMANDS[opcode](self, param_1, param_2, data)
+            if self.is_508:  # sections 2.5.1 and 9.17 of the ATECC508A sheet
+                if opcode in {0x02, 0x1B, 0x24}:  # Read, Random, Counter
+                    self.temp_key.valid = False
+                if opcode != 0x47:
+                    self.sha = None
         except Refused as refusal:
             answer = bytes(refusal.args)
         if answer is None:
@@ -314,8 +319,11 @@ class SimChip:
     def read_command(self, zone, address, data):
         need(not data and zone & 0x40 == 0, PARSE)
         length = 32 if zone & 0x80 else 4
+        if zone & 3 == 2:
+            need(self.data_locked)  # a real ATECC608B checks this before the address
         memory, start, slot = self._place(zone, address, length)
         content = bytes(memory[start : start + length])
+        # Zeros after the end of a short last block: section 9.1.4 of the ATECC508A sheet
         content += bytes(length - len(content))
         if zone & 3 == 0:
             return content
@@ -414,8 +422,8 @@ class SimChip:
         elif zone == 2:
             value = self.use_key(key_id, False)
             no_mac = bool(self.slot_config(key_id) & 0x10)
-            need(len(data) == (4 if no_mac else 0), PARSE)
-            head = data or head
+            need(len(data) == 4 or not (data or no_mac), PARSE)
+            head = data if no_mac else head  # without NoMac, the 4 bytes are ignored
         else:
             need(not self.is_508, PARSE)
             head = bytes([0x15, zone, key_id & 0xFF, 0]) if zone == 3 else head

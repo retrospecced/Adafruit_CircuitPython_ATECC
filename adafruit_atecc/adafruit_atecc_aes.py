@@ -42,7 +42,9 @@ class AES:
         if self._key is not None and (len(self._key) != 16 or key_block):
             raise ValueError("The key must have 16 bytes, and then key_block must be 0")
 
-    def _start(self):
+    def _start(self, iv: bytes = bytes(16)):
+        if len(iv) != 16:  # checked here because xor() stops at the end of the shorter one
+            raise ValueError("The IV or counter must have 16 bytes")
         # Other commands may have erased it since the last time
         if self._key is not None:
             self._atecc.set_temp_key(self._key + bytes(16))
@@ -59,7 +61,7 @@ class AES:
         """
         if len(data) % 16:
             raise ValueError("The length must be a multiple of 16")
-        self._start()
+        self._start(iv)
         result = b""
         for i in range(0, len(data), 16):
             iv = self._encrypt(xor(data[i : i + 16], iv))
@@ -70,7 +72,7 @@ class AES:
         """The opposite of `cbc_encrypt`."""
         if len(data) % 16:
             raise ValueError("The length must be a multiple of 16")
-        self._start()
+        self._start(iv)
         result = b""
         for i in range(0, len(data), 16):
             block = data[i : i + 16]
@@ -84,9 +86,14 @@ class AES:
 
         :param bytes counter: The first counter block, 16 bytes. Never use one twice with the
                               same key.
-        :param int counter_bytes: How many bytes at the end of the block count
+        :param int counter_bytes: How many bytes at the end of the block count, 1 to 16. After
+                                  their highest value they go on with 0.
         """
-        self._start()
+        if not 1 <= counter_bytes <= 16:
+            raise ValueError("counter_bytes must be 1 to 16")
+        if len(data) > 16 << 8 * counter_bytes:
+            raise ValueError("The data is too long: the counter would repeat")
+        self._start(counter)
         fixed = bytes(counter[: 16 - counter_bytes])
         count = int.from_bytes(counter[16 - counter_bytes :], "big")
         result = b""
@@ -111,6 +118,8 @@ class AES:
         return self._encrypt(xor(xor(last, subkey), result))
 
     def _gcm(self, iv: bytes, data: bytes, aad: bytes, is_decryption: bool):
+        if not iv:  # the tag of an empty message would be the secret key of GHASH
+            raise ValueError("The IV must not be empty")
         self._start()
         h = self._encrypt(bytes(16))
         if len(iv) == 12:

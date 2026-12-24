@@ -107,14 +107,16 @@ def test(name, wanted, function, *args):
     return got
 
 
-def protected(name, function, *args):
-    """The library itself has to stop this, before the guard sees it."""
+def stopped(wanted, name, function, *args):
+    """The library itself has to stop this, before anything is sent."""
+    sent = dict(guard.sent)
     try:
         function(*args)
-    except ATECCProtectionError:
-        counts["ok"] += 1
-        print("ok not allowed:", name)
-        return
+    except wanted:
+        if guard.sent == sent:
+            counts["ok"] += 1
+            print("ok not allowed:", name)
+            return
     except (Blocked, ATECCError) as error:
         print(error)
     counts["WRONG"] += 1
@@ -133,17 +135,24 @@ before = atecc.read_config()
 IS_NEW = before[87] == 0x55
 print("configuration locked:", not IS_NEW, "- data locked:", before[86] != 0x55)
 
-protected("lock 0", atecc.lock, 0)
-protected("lock 1", atecc.lock, 1)
-protected("lock_all_zones", atecc.lock_all_zones)
-protected("lock_config", atecc.lock_config, before)
-protected("lock_slot", atecc.lock_slot, 0)
-protected("lock_data", atecc.lock_data, b"")
-protected("update_extra", atecc.update_extra, 84, 1)
-protected("write_config", atecc.write_config, before)
-protected("write_slot", atecc.write_slot, 8, bytes(32))
-protected("counter", atecc.counter, 0)
-protected("gen_key", atecc.gen_key, bytearray(64), 0, True)
+stopped(ATECCProtectionError, "lock 0", atecc.lock, 0)
+stopped(ATECCProtectionError, "lock 1", atecc.lock, 1)
+stopped(ATECCProtectionError, "lock_all_zones", atecc.lock_all_zones)
+stopped(ATECCProtectionError, "lock_config", atecc.lock_config, before)
+stopped(ATECCProtectionError, "lock_slot", atecc.lock_slot, 0)
+stopped(ATECCProtectionError, "lock_data", atecc.lock_data, b"")
+stopped(ATECCProtectionError, "update_extra", atecc.update_extra, 84, 1)
+stopped(ATECCProtectionError, "write_config", atecc.write_config, before)
+stopped(ATECCProtectionError, "write_slot", atecc.write_slot, 8, bytes(32))
+stopped(ATECCProtectionError, "counter", atecc.counter, 0)
+stopped(ATECCProtectionError, "gen_key", atecc.gen_key, bytearray(64), 0, True)
+
+limited, atecc._limited = atecc._limited, 1 << 14  # as if slot 14 had LimitedUse
+stopped(ATECCProtectionError, "HMAC with a key that counts", atecc.hmac_sha256, 14, b"x")
+stopped(ATECCProtectionError, "MAC with a key that counts", atecc.mac, 0, 14, bytes(32))
+stopped(ATECCProtectionError, "GenDig with a key that counts", atecc.gen_dig, 2, 14)
+test("HMAC with a key from outside", 32, lambda: len(atecc.hmac_sha256(b"key", b"x")))
+atecc._limited = limited
 
 test("version", 0x60, lambda: atecc.version() >> 8)
 test("self test", 0, atecc.self_test)
@@ -193,6 +202,9 @@ MAC = H("6a7d0ccf21ac966576a83d9bd62c36d08b97855247e622d9b8ee7847d9b67444")
 test("HMAC, 200 bytes", MAC, atecc.hmac_sha256, b"\x0b" * 20, b"m" * 200)
 KEY = H("55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc")
 test("PBKDF2", KEY, atecc.pbkdf2_hmac_sha256, b"passwd", b"salt", 1)
+KEY = H("92df5c4cd7d900ab0b42336ea617caa1d3440cb93b8e8fb03fe3b31781c723cc")
+test("PBKDF2, 3 rounds", KEY, atecc.pbkdf2_hmac_sha256, b"passwd", b"salt", 3)
+stopped(ValueError, "PBKDF2 without rounds", atecc.pbkdf2_hmac_sha256, b"passwd", b"salt", 0)
 
 # ---- TempKey: adafruit_atecc_host, which was compared with CryptoAuthLib ----
 
@@ -206,6 +218,13 @@ def random_temp_key():
 
 
 test("Nonce with 32 bytes", True, in_temp_key, KEY, atecc.set_temp_key, KEY)
+test(
+    "TempKey after reading the settings",
+    True,
+    in_temp_key,
+    KEY,
+    lambda: (atecc.set_temp_key(KEY), atecc.read_config()),
+)
 test("Nonce with random number", True, lambda: in_temp_key(random_temp_key(), int))
 atecc.set_temp_key(KEY)
 DERIVED = host.nonce(KEY, NUM_IN, 0, 0x8000)
@@ -246,6 +265,15 @@ test("AES-CBC", H("7649abac8119b246cee98e9b12e9197d"), aes.cbc_encrypt, IV, PLAI
 test("AES-CBC back", PLAIN, aes.cbc_decrypt, IV, H("7649abac8119b246cee98e9b12e9197d"))
 IV = H("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
 test("AES-CTR", H("874d6191b620e3261bef6864990db6ce"), aes.ctr, IV, PLAIN)
+STREAM = H("54f47b323a997b8b6a63557c9e32966f22077d09ef50ea15fabcd3ac4b3bfeda")
+IV = b"n" * 12 + b"\xff" * 4  # the counter goes on with 0
+test("AES-CTR, 4 bytes count", STREAM, aes.ctr, IV, bytes(32), 4)
+stopped(ValueError, "AES-CBC with a short IV", aes.cbc_encrypt, IV[1:], PLAIN)
+stopped(ValueError, "AES-CBC back with a short IV", aes.cbc_decrypt, IV[1:], PLAIN)
+stopped(ValueError, "AES-CTR with a short counter", aes.ctr, IV[:12], PLAIN)
+stopped(ValueError, "AES-CTR that does not count", aes.ctr, IV, PLAIN, 0)
+stopped(ValueError, "AES-CTR that is too long", aes.ctr, IV, bytes(4097), 1)
+stopped(ValueError, "AES-GCM without an IV", aes.gcm_encrypt, b"", PLAIN)
 test("AES-CMAC", H("070a16b46b4d4144f79bdd9dd04a287c"), aes.cmac, PLAIN)
 test("AES-CMAC, 0 bytes", H("bb1d6929e95937287fa37d129b756746"), aes.cmac, b"")
 aes = AES(atecc, H("feffe9928665731c6d6a8f9467308308"))
@@ -297,6 +325,9 @@ test("Verify", True, atecc.verify, DIGEST, SIGNATURE, PUBLIC)
 test("Verify, wrong digest", False, atecc.verify, TEXT_SHA, SIGNATURE, PUBLIC)
 atecc.nonce(DIGEST, 0x43)
 test("Verify from the buffer", b"\x00", atecc.execute, 0x45, 0x22, 4, SIGNATURE + PUBLIC)
+atecc.nonce(DIGEST, 0x43)
+atecc.read_config()
+test("The same after a Read", b"\x00", atecc.execute, 0x45, 0x22, 4, SIGNATURE + PUBLIC)
 if IS_NEW:  # the private key is always FFFF0000... then
     KEY = H(
         "d5ee944c1e462136d9614cf10e758cc91919afb332e133a3b9c87ef9949fedc9"

@@ -29,6 +29,33 @@ class AesTest(ChipTest):
         # the counter starts again from 0 without changing the bytes before it
         two = aes.ctr(b"n" * 12 + b"\xff" * 4, bytes(32), 4)
         self.assertEqual(two[16:], aes.ctr(b"n" * 12 + bytes(4), bytes(16), 4))
+        # all 256 values of one byte can be used, from any start
+        stream = aes.ctr(bytes(15) + b"\x80", bytes(4096), 1)
+        self.assertEqual(len({stream[i : i + 16] for i in range(0, 4096, 16)}), 256)
+
+    def test_wrong_iv(self):
+        """An IV that is too short would lose bytes, or count in the nonce."""
+        aes = AES(self.atecc, bytes(16))
+        self.sim.log.clear()
+        for length in (0, 12, 15, 17, 32):
+            for data in (b"", bytes(16), bytes(48)):
+                for function in (aes.cbc_encrypt, aes.cbc_decrypt, aes.ctr):
+                    with self.subTest(function=function.__name__, iv=length, data=len(data)):
+                        with self.assertRaises(ValueError):
+                            function(bytes(range(length)), data)
+        with self.assertRaises(ValueError):
+            aes.gcm_encrypt(b"", b"")  # the tag would be the secret key of GHASH
+        self.assertEqual(self.sim.log, [])  # refused before anything went to the chip
+
+    def test_repeated_counter(self):
+        """Two blocks with the same counter would give away the XOR of the messages."""
+        aes = AES(self.atecc, bytes(16))
+        self.sim.log.clear()
+        for counter_bytes, length in ((0, 32), (-1, 32), (17, 32), (1, 4097), (2, 1048577)):
+            with self.subTest(counter_bytes=counter_bytes):
+                with self.assertRaises(ValueError):
+                    aes.ctr(bytes(16), bytes(length), counter_bytes)
+        self.assertEqual(self.sim.log, [])
 
     def test_cmac(self):
         for key, message, mac in vectors.AES_CMAC:

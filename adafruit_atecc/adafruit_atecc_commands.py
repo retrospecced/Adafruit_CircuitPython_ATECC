@@ -85,13 +85,10 @@ class ATECCFull(ATECC):
     The parameters are the same as for `ATECC`, and so is the protection against accidents.
     """
 
-    _serial = None
-
-    @property
-    def _sn(self) -> bytes:
-        if self._serial is None:
-            self._serial = self.serial_bytes
-        return self._serial
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Not later: in an ATECC508A, reading it erases TempKey
+        self._sn = self.serial_bytes
 
     def _matches(self, opcode: int, param_1: int, param_2: int, data: bytes, size: int = 1):
         """The answer of a command that checks something, or None if it did not match."""
@@ -156,6 +153,7 @@ class ATECCFull(ATECC):
         check_slot(slot)
         length = 36 if slot < 8 else 416 if slot == 8 else 72
         data = bytearray()
+        # The last block can be shorter: the chip allows 32 bytes there too, and adds zeros
         for block in range((length + 31) // 32):
             data += self.read(2, slot_address(slot, block), 32)
         return data[:length]
@@ -177,7 +175,9 @@ class ATECCFull(ATECC):
         """
         num_in = os.urandom(20)
         temp_key = host.nonce(self.nonce(num_in), num_in)
-        self.gen_dig(2, key_slot)
+        # A key with NoMac needs these 4 bytes; for others the chip ignores them. They are the
+        # start of the command, which it uses in the message otherwise, so the result is the same.
+        self.gen_dig(2, key_slot, bytes((_OP_GEN_DIG, 2, key_slot, 0)))
         return host.gen_dig(self._sn, temp_key, key, 2, key_slot)
 
     def read_encrypted(self, slot: int, block: int, key_slot: int, key: bytes) -> bytes:

@@ -99,6 +99,35 @@ class MemoryTest(ChipTest):
         with self.assertRaises(ValueError):
             self.atecc.write_slot(8, b"abc")
 
+    def test_short_last_block(self):
+        """
+        The last block of slots 0-7 and 9-15 has only 4 or 8 bytes. The data sheets allow 32
+        bytes there: a read adds zeros, a write ignores the rest.
+        """
+        self.sim.config[32:34] = bytes(2)  # slot 6: anybody can read and write it
+        for slot, length in ((6, 36), (12, 72)):
+            content = bytes(range(1, length + 1))
+            whole = length // 32 * 32
+            for start in range(0, length, 32):
+                part = content[start : start + 32]
+                self.atecc.write_slot(slot, part + b"?" * (32 - len(part)), start // 32)
+            self.assertEqual(self.atecc.read_slot(slot), content)
+            last = self.atecc.read(2, slot_address(slot, length // 32), 32)
+            self.assertEqual(last, content[whole:] + bytes(32 - length % 32))
+        # secret slots refuse 4 bytes, so this is the only way to their last bytes
+        self.atecc.write_encrypted(3, 1, b"last" + b"?" * 28, 4, SHARED_KEY)
+        self.assertEqual(self.sim.slots[3][32:], b"last")
+        self.assertEqual(self.atecc.read_encrypted(3, 1, 4, SHARED_KEY), b"last" + bytes(28))
+        self.assert_refused(0x0F, self.atecc.read, 2, slot_address(3, 1))
+        for address in (0x0200, 0x0360, 0x0D40):  # blocks that are not there at all
+            self.assert_refused(0x03, self.atecc.read, 2, address, 32)
+
+    def test_open_chip(self):
+        """Before the lock, a real ATECC608B refuses all reads of slots with the same code."""
+        atecc = commands.ATECCFull(SimChip())
+        for address in (0x0100, 0x0160, 0x0200, 0x0260, 0x0360, 0x0D40):
+            self.assert_refused(0x0F, atecc.read, 2, address, 32)
+
     def test_encrypted(self):
         new = hashlib.sha256(b"new").digest()
         self.assert_refused(0x0F, self.atecc.write_slot, 3, new)
@@ -110,6 +139,12 @@ class MemoryTest(ChipTest):
         self.assertNotEqual(self.atecc.read_encrypted(3, 0, 4, bytes(32)), new)
         for _opcode, _mode, _param, data in self.sim.log:
             self.assertNotIn(new, data)  # it never crossed the wires in the clear
+
+    def test_encrypted_with_no_mac(self):
+        """The key for the encryption may have NoMac set. GenDig needs 4 more bytes then."""
+        self.sim.config[20 + 2 * 4] |= 0x10
+        self.test_encrypted()
+        self.test_private_key()
 
     def test_private_key(self):
         private = hashlib.sha256(b"private").digest()
@@ -182,6 +217,7 @@ class SharedKeyTest(ChipTest):
             (0, 2, config[64:96], b"", b""),
             (1, 1, OTP[32:], b"", b""),
             (2, 4, SHARED_KEY, b"", b""),
+            (2, 4, SHARED_KEY, b"abcd", b""),  # not NoMac: ignored
             (2, 13, b"thirteen" + bytes(24), b"abcd", b"abcd"),
             (3, 5, DIGEST, DIGEST, b""),
             (3, 0x8005, DIGEST, DIGEST, b""),
@@ -227,6 +263,20 @@ class HmacCommandTest(ChipTest):
             temp = host.nonce(self.atecc.nonce(b"n" * 20), b"n" * 20)
             wanted = host.hmac_command(self.serial, SHARED_KEY, temp, mode, 4, OTP)
             self.assertEqual(self.atecc.hmac(mode, 4), wanted)
+
+    def test_first_command(self):
+        """
+        In an ATECC508A, reading the serial number erases TempKey. So a new object must know it
+        before the nonce of its first command.
+        """
+        new = hashlib.sha256(b"new").digest()
+        commands.ATECCFull(self.sim).write_encrypted(3, 0, new, 4, SHARED_KEY)
+        self.assertEqual(commands.ATECCFull(self.sim).read_encrypted(3, 0, 4, SHARED_KEY), new)
+        commands.ATECCFull(self.sim).write_private_key(1, new, 4, SHARED_KEY)
+        self.assertTrue(commands.ATECCFull(self.sim).authorize(4, SHARED_KEY))
+        atecc = commands.ATECCFull(self.sim)
+        atecc.nonce(b"n" * 20)
+        atecc.derive_key(5, 0, SHARED_KEY)
 
 
 class ShaTest(ChipTest):
