@@ -37,7 +37,10 @@ Implementation Notes
   https://github.com/adafruit/circuitpython/releases
 """
 
-from adafruit_binascii import b2a_base64
+try:  # most boards have this built in, which saves RAM
+    from binascii import b2a_base64
+except ImportError:
+    from adafruit_binascii import b2a_base64
 
 import adafruit_atecc.adafruit_atecc_asn1 as asn1
 from adafruit_atecc.adafruit_atecc import ATECC
@@ -144,21 +147,11 @@ class CSR:
         # Terminator
         csr_info += b"\xa0\x00"
 
-        # Init. SHA-256 Calculation
-        csr_info_sha_256 = bytearray(64)
+        # SHA-256 Calculation
         self._atecc.sha_start()
-
-        for i in range(0, len_csr_info + len_csr_info_header, 64):
-            chunk_len = (len_csr_info_header + len_csr_info) - i
-
-            chunk_len = min(chunk_len, 64)
-            if chunk_len == 64:
-                self._atecc.sha_update(csr_info[i : i + 64])
-            else:
-                csr_info_sha_256 = self._atecc.sha_digest(csr_info[i:])
+        csr_info_sha_256 = self._atecc.sha_digest(csr_info)
 
         # Sign the SHA256 Digest
-        signature = bytearray(64)
         signature = self._atecc.ecdsa_sign(self._slot, csr_info_sha_256)
 
         # Calculations for signature and csr length

@@ -39,6 +39,20 @@ Implementation Notes
 import struct
 
 
+def _get_integer(value: bytearray) -> bytes:
+    """
+    Returns a positive number as ASN.1 INTEGER.
+
+    :param bytearray value: The number, highest byte first
+    """
+    value = bytes(value)
+    while len(value) > 1 and value[0] == 0x00:
+        value = value[1:]
+    if value[0] & 0x80:  # it would be a negative number
+        value = b"\x00" + value
+    return b"\x02" + struct.pack("B", len(value)) + value
+
+
 def get_signature(signature: bytearray, data: bytearray) -> int:
     """
     Appends signature data to buffer.
@@ -51,50 +65,11 @@ def get_signature(signature: bytearray, data: bytearray) -> int:
     data += b"\x30\x0a\x06\x08"
     # ECDSA with SHA256
     data += b"\x2a\x86\x48\xce\x3d\x04\x03\x02"
-    r = signature[0]
-    s = signature[32]
-    r_len = 32
-    s_len = 32
-
-    while r == 0x00 and r_len > 1:
-        r += 1
-        r_len -= 1
-
-    while s == 0x00 and s_len > 1:
-        s += 1
-        s_len -= 1
-
-    if r & 0x80:
-        r_len += 1
-
-    if s & 0x80:
-        s_len += 1
-
-    data += b"\x03" + struct.pack("B", r_len + s_len + 7) + b"\x00"
-
-    data += b"\x30" + struct.pack("B", r_len + s_len + 4)
-
-    data += b"\x02" + struct.pack("B", r_len)
-
-    if r & 0x80:
-        data += b"\x00"
-        r_len -= 1
-    data += signature[0:r_len]
-
-    if r & 0x80:
-        r_len += 1
-
-    data += b"\x02" + struct.pack("B", s_len)
-    if s & 0x80:
-        data += b"\x00"
-        s_len -= 1
-
-    data += signature[s_len:]
-
-    if s & 0x80:
-        s_len += 1
-
-    return 21 + r_len + s_len
+    numbers = _get_integer(signature[:32]) + _get_integer(signature[32:])
+    data += b"\x03" + struct.pack("B", len(numbers) + 3) + b"\x00"
+    data += b"\x30" + struct.pack("B", len(numbers))
+    data += numbers
+    return 17 + len(numbers)
 
 
 def get_issuer_or_subject(
@@ -149,7 +124,7 @@ def get_name(name: str, obj_type: int, data: bytearray) -> int:
 
     # ASN.1 PRINTABLE STRING
     data += b"\x13" + struct.pack("B", len(name))
-    data.extend(name)
+    data += bytes(name, "utf-8")
     return len(name) + 11
 
 
@@ -205,25 +180,7 @@ def get_signature_length(signature: bytearray) -> int:
     :param bytearray signature: Signed SHA256 hash.
     :return: length of ECDSA signature.
     """
-    r = signature[0]
-    s = signature[32]
-    r_len = 32
-    s_len = 32
-
-    while r == 0x00 and r_len > 1:
-        r += 1
-        r_len -= 1
-
-    if r & 0x80:
-        r_len += 1
-
-    while s == 0x00 and s_len > 1:
-        s += 1
-        s_len -= 1
-
-    if s & 0x80:
-        s_len += 1
-    return 21 + r_len + s_len
+    return 17 + len(_get_integer(signature[:32])) + len(_get_integer(signature[32:]))
 
 
 def get_sequence_header_length(seq_header_len: int) -> int:
