@@ -26,6 +26,7 @@ expected results come from somewhere else:
 
 ``on_chip.py`` runs on a CircuitPython board with a real chip. It changes nothing in the chip: a
 guard of its own only lets commands through that read, or that calculate in RAM.
+``test_on_chip.py`` runs the same script with the simulated chip, and tests the guard.
 
 What was tested on a real chip
 ------------------------------

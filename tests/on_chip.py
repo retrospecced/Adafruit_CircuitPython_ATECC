@@ -33,23 +33,29 @@ class Blocked(Exception):
     """The guard did not send a packet."""
 
 
-# Only what is listed here gets through: opcode, and a check of mode and param2
+# Only what is listed here gets through: opcode, and a check of mode, param2 and data. The chip
+# ignores some bits of the mode (for SHA, all but the lowest three), so these checks look at the
+# bits that select the operation.
 HARMLESS = {
-    0x02: lambda mode, param: True,  # Read
-    0x16: lambda mode, param: True,  # Nonce
-    0x1B: lambda mode, param: True,  # Random
-    0x77: lambda mode, param: True,  # SelfTest
-    0x30: lambda mode, param: mode < 3 or (mode == 4 and param == 0),  # Info; not set the latch
-    0x24: lambda mode, param: mode == 0,  # Counter: only read
-    0x47: lambda mode, param: mode & 7 != 3 and (mode != 4 or param == 0xFFFF),  # SHA, HMAC
-    0x51: lambda mode, param: param == 0xFFFF or mode == 3,  # AES with TempKey, GFM
-    0x15: lambda mode, param: mode != 2,  # GenDig, not with a slot
-    0x08: lambda mode, param: mode & 2 != 0,  # MAC with TempKey as the key
-    0x28: lambda mode, param: mode & 2 != 0,  # CheckMac with TempKey as the key
-    0x45: lambda mode, param: mode & 7 == 2,  # Verify with a public key from outside
-    0x40: lambda mode, param: mode == 4 and param == 0xFFFF,  # GenKey into TempKey
-    0x43: lambda mode, param: mode & 0x0D == 0x0D,  # ECDH with TempKey, not into a slot
-    0x56: lambda mode, param: mode & 3 != 2 and mode & 0x1C != 0x08,  # KDF without slots
+    0x02: lambda mode, param, data: True,  # Read
+    0x16: lambda mode, param, data: True,  # Nonce
+    0x1B: lambda mode, param, data: True,  # Random
+    0x77: lambda mode, param, data: True,  # SelfTest
+    0x30: lambda mode, param, data: mode < 3 or (mode == 4 and param == 0),  # Info; no latch set
+    0x24: lambda mode, param, data: mode == 0,  # Counter: only read
+    # SHA; HMAC only with TempKey, and no public key from a slot
+    0x47: lambda mode, param, data: mode & 7 in {0, 1, 2, 6, 7}
+    or (mode & 7 == 4 and param == 0xFFFF),
+    0x51: lambda mode, param, data: param == 0xFFFF or mode == 3,  # AES with TempKey, GFM
+    0x15: lambda mode, param, data: mode in {0, 1, 3, 4, 5},  # GenDig, not with a slot
+    0x08: lambda mode, param, data: mode & 2 != 0,  # MAC with TempKey as the key
+    0x28: lambda mode, param, data: mode & 2 != 0,  # CheckMac with TempKey as the key
+    0x45: lambda mode, param, data: mode & 0x87 == 2,  # Verify: key from outside, and no MAC
+    0x40: lambda mode, param, data: mode == 4 and param == 0xFFFF,  # GenKey into TempKey
+    0x43: lambda mode, param, data: mode & 0x0F == 0x0D,  # ECDH with TempKey, clear output
+    # KDF with TempKey, clear output; HKDF only with a message from outside
+    0x56: lambda mode, param, data: mode & 0x1F == 0x10
+    and (mode & 0x60 != 0x40 or data[0] & 3 == 2),
 }
 
 
@@ -59,6 +65,7 @@ class Guard:
     def __init__(self, i2c):
         self.i2c = i2c
         self.sent = {}
+        self.encrypts = True  # until the script knows that ChipOptions does not demand it
 
     def try_lock(self):
         return self.i2c.try_lock()
@@ -77,8 +84,10 @@ class Guard:
             if len(packet) < 8 or packet[0] != 3:
                 raise Blocked("unknown packet")
             opcode, mode, param = packet[2], packet[3], packet[4] | packet[5] << 8
-            if opcode not in HARMLESS or not HARMLESS[opcode](mode, param):
+            if opcode not in HARMLESS or not HARMLESS[opcode](mode, param, packet[6:-2]):
                 raise Blocked(f"opcode 0x{opcode:02x}, mode 0x{mode:02x}, 0x{param:04x}")
+            if self.encrypts and opcode in {0x43, 0x56}:
+                raise Blocked("ECDH or KDF, and ChipOptions demands the IO protection key")
             self.sent[opcode] = self.sent.get(opcode, 0) + 1
         self.i2c.writeto(address, buffer, start=start, end=end)
 
@@ -132,6 +141,9 @@ def in_temp_key(wanted, prepare, *args):
 guard = Guard(board.I2C())
 atecc = ATECCFull(guard, allow_writes=False)
 before = atecc.read_config()
+if before[6] != 0x60:  # an ATECC508A may take TempKey's number for slot 15
+    raise RuntimeError("This test is only for an ATECC608")
+guard.encrypts = before[91] & 0x05 != 0  # ChipOptions: ECDHProt and KDFProt
 IS_NEW = before[87] == 0x55
 print("configuration locked:", not IS_NEW, "- data locked:", before[86] != 0x55)
 

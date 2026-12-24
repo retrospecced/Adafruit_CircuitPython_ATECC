@@ -791,7 +791,7 @@ class SimChip:
 
     def sha_command(self, mode, param, data):
         kind = mode & 7
-        need(mode & 0x38 == 0, PARSE)
+        need(not self.is_508 or mode & 0x38 == 0, PARSE)  # a real ATECC608B ignores these bits
         need(kind <= (5 if self.is_508 else 7) and (kind != 5 or self.is_508), PARSE)
         if kind == 0:
             need(not data, PARSE)
