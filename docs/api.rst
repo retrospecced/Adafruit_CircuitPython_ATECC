@@ -8,6 +8,9 @@ API Reference
 .. automodule:: adafruit_atecc
    :members:
 
+.. automodule:: adafruit_atecc.adafruit_atecc_base
+   :members:
+
 .. automodule:: adafruit_atecc.adafruit_atecc
    :members:
 

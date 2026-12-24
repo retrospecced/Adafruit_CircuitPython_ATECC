@@ -68,8 +68,10 @@ Examples of using this module are in examples folder.
 
 The functions are in several files, because boards with little RAM should only load what they need:
 
-* ``adafruit_atecc``: class ``ATECC`` with random numbers, SHA-256, HMAC, PBKDF2, ECDSA signatures,
-  ECDH, new keys, the configuration and locking (about 10 KB of RAM as ``.mpy`` file)
+* ``adafruit_atecc_base``: class ``ATECCBase`` with HMAC-SHA256, PBKDF2, reading the settings, any other
+  command with ``execute``, and the protection below (about 5 KB of RAM as ``.mpy`` file)
+* ``adafruit_atecc``: class ``ATECC``, which adds random numbers, SHA-256, ECDSA signatures, ECDH, new
+  keys, writing the configuration and locking (about 4 KB more)
 * ``adafruit_atecc_commands``: class ``ATECCFull``, which adds all other commands of the
   chips, and ``adafruit_atecc_host``: the calculations for the other side (about 9 KB more)
 * ``adafruit_atecc_aes``: AES-128 with CBC, CTR, CMAC and GCM (about 2 KB more)

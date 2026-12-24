@@ -12,9 +12,10 @@ from sim_chip import SimChip
 from stand_ins import Clock
 
 import adafruit_atecc.adafruit_atecc as base
+import adafruit_atecc.adafruit_atecc_base
 from adafruit_atecc.adafruit_atecc_commands import ATECCFull
 
-base.time = Clock
+adafruit_atecc.adafruit_atecc_base.time = Clock
 
 SHARED_KEY = bytes(range(0x40, 0x60))  # slot 4
 IO_KEY = bytes(range(0x80, 0xA0))  # slot 7
