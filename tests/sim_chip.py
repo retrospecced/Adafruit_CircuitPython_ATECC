@@ -704,10 +704,19 @@ class SimChip:
         elif algorithm == 0:
             need(details >> 24 == len(message), PARSE)
             key = key[: 16 * ((details & 3) + 1)]
+            aead, length = details >> 9 & 3, 64 if details & 0x100 else 32
+            need(aead != 1, PARSE)
             result, a = b"", message
-            while len(result) < (64 if details & 0x100 else 32):
+            while len(result) < (96 if aead else length):
                 a = hmac.new(key, a, "sha256").digest()
                 result += hmac.new(key, a + message, "sha256").digest()
+            if aead:  # the first 32 bytes, the MAC keys, are not needed
+                result = result[32:]
+            if aead == 3:  # one half goes to the target, the other out, never encrypted
+                need(target not in {0x10, 0x14}, PARSE)
+                self._store_kdf(target, key_id >> 8, result[:32])
+                return result[32:]
+            result = result[:length]
         else:
             need(algorithm == 0x40, PARSE)
             need(details >> 24 == len(message) or not details & 3, PARSE)

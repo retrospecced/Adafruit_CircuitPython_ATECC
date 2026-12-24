@@ -511,6 +511,32 @@ class KdfTest(ChipTest):
         )
         self.assertEqual(host.io_decrypt(IO_KEY, answer), wanted)
 
+    def test_encryption_that_the_settings_demand(self):
+        """ChipOptions can encrypt the answers of KDF and ECDH, whatever the command says."""
+        secret, seed, label, wanted = vectors.TLS12_PRF
+        clear = [self.atecc.kdf_hkdf(b"x", 4), self.atecc.ecdh(1, PUBLIC_KEY)]
+        self.sim.config[91] = 0x75  # ECDHProt and KDFProt = 1
+        encrypted = [self.atecc.kdf_hkdf(b"x", 4), self.atecc.ecdh(1, PUBLIC_KEY)]
+        for length in (32, 64):
+            self.atecc.set_temp_key(secret + bytes(16))
+            clear.append(wanted[:length])
+            encrypted.append(self.atecc.kdf_prf(label + seed, key_length=16, length=length))
+        for one, other in zip(clear, encrypted):
+            self.assertEqual(len(other), len(one) + 32)
+            self.assertEqual(host.io_decrypt(IO_KEY, other), one)
+
+    def test_prf_for_aead(self):
+        """Two keys of 32 bytes, from bytes 32-95: one stays in the chip, the other comes out."""
+        secret, seed, label, wanted = vectors.TLS12_PRF
+        wanted += vectors.TLS12_PRF_MORE
+        message = label + seed
+        for options in (0x70, 0x75):  # never encrypted
+            self.sim.config[91] = options
+            self.atecc.set_temp_key(secret + bytes(16))
+            answer = self.atecc.kdf(0x00, 0, 0x600 | len(message) << 24, message)
+            self.assertEqual(answer, wanted[64:96])
+            self.assertEqual(self.sim.temp_key.value[:32], wanted[32:64])
+
 
 class SecureBootTest(ChipTest):
     signature = ref.ecdsa_sign(PRIVATE_KEY, DIGEST, 424242)

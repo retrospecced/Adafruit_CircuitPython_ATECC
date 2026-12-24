@@ -371,6 +371,8 @@ TLS12_PRF = (
         "6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab"
     ),
 )
+# Bytes 64 to 95 of the same, from OpenSSL
+TLS12_PRF_MORE = H("4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff701")
 
 # FIPS 197, appendix C.1, and NIST SP 800-38A, F.1.1: key, plaintext, ciphertext
 AES_ECB = (

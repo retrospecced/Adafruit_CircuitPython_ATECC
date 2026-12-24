@@ -380,7 +380,8 @@ class ATECC(ATECCBase):
         :param int slot_num: ECC slot containing private key.
         :param bytearray public_key: 64-byte public key (X||Y).
         :param int mode: Mode parameter, defaults to 0x0C. An ATECC508 needs 0x00.
-        :return: bytearray containing the shared secret
+        :return: bytearray containing the shared secret, 32 bytes. If there are 64, ChipOptions
+                 demands encryption; see `adafruit_atecc_host.io_decrypt`.
         """
         assert len(public_key) == 64, "Public key must be 64 bytes (X||Y)"
         return self.execute(OP_ECDH, mode, slot_num, public_key, {1, 32, 64})

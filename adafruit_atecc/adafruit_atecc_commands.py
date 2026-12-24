@@ -513,12 +513,14 @@ class ATECCFull(ATECC):
         :param int key_id: The slot of the key, plus 256 times the slot for the result
         :param int details: 4 bytes of details that depend on the algorithm
         :param bytes message: Up to 128 bytes
-        :return: the result (32 or 64 bytes) if it goes to the output, or one byte
+        :return: the result (32 or 64 bytes) if it goes to the output, or one byte. If
+                 ChipOptions demands it, KDF_TO_OUTPUT is encrypted too: then the answer has
+                 32 bytes more, and `adafruit_atecc_host.io_decrypt` decrypts it.
         """
         data = details.to_bytes(4, "little") + bytes(message)
-        size = {1}
+        size = {1, 32}  # 32: PRF for AEAD can store one half of its result and send the other
         if (mode & 0x1C) == KDF_TO_OUTPUT:
-            size = {32, 64}
+            size = {32, 64, 96}
         elif (mode & 0x1C) == KDF_TO_ENCRYPTED_OUTPUT:
             size = {64, 96}
         return self.execute(_OP_KDF, mode, key_id, data, size)
@@ -544,7 +546,8 @@ class ATECCFull(ATECC):
         :param bytes label_and_seed: The label and the seed, one after the other
         :param int key: The slot of the key (the "secret"), or TEMP_KEY
         :param int key_length: 16, 32, 48 or 64
-        :param int length: How many bytes to make: 32 or 64
+        :param int length: How many bytes to make: 32 or 64. If the answer has 32 more, it is
+                           encrypted; see `kdf`.
         :param int target: One of the KDF_TO... numbers
         :param int target_slot: The slot for the result with KDF_TO_SLOT
         """
