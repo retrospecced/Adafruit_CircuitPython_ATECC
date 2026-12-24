@@ -168,6 +168,8 @@ class SimChip:
                 if opcode != 0x47:
                     self.sha = None
         except Refused as refusal:
+            if self.is_508:  # section 9.17: any error ends the SHA calculation
+                self.sha = None
             answer = bytes(refusal.args)
         if answer is None:
             answer = b"\x00"
@@ -194,8 +196,14 @@ class SimChip:
 
     @property
     def io_key(self):
+        """No data sheet says if this counts for LimitedUse. The careful answer is yes."""
         need(self.options & 0x02)
-        return self.slots[self.options >> 12][:32]
+        return self.use_key(self.options >> 12)
+
+    def must_encrypt(self, shift):
+        """ECDHProt (shift 8) and KDFProt (10) in ChipOptions: no answer without encryption"""
+        need(not self.options & 0x02 or self.options >> shift & 3 != 2)
+        return self.options & 0x02 and self.options >> shift & 3 == 1
 
     def serial(self, *places):
         sn = self.config[0:4] + self.config[8:13]
@@ -494,6 +502,8 @@ class SimChip:
         need(digest == response, MISMATCH)
         if not mode & 2:
             self.auth_slot = key_id
+            if not self.is_508 and self.config[68] == (key_id & 15) << 4 | 0x0A:
+                self.config[68] &= 0xF0  # this ends UseLock (its other effects are not simulated)
 
     def hmac_command(self, mode, key_id, data):
         need(mode & 0x8B == 0 and not data, PARSE)
@@ -664,12 +674,12 @@ class SimChip:
         if target == 0x08:
             self.temp_key = TempKey(secret, True)
             return None
-        return self._protect(secret) if mode & 2 else secret
+        return self._protect(secret) if mode & 2 or self.must_encrypt(8) else secret
 
     def _protect(self, result):
         """Encrypts an answer with the IO protection key."""
-        salt = self.random_bytes()
-        key = sha256(self.io_key, salt[:16]) + sha256(self.io_key, salt[16:])
+        salt, io_key = self.random_bytes(), self.io_key
+        key = sha256(io_key, salt[:16]) + sha256(io_key, salt[16:])
         return xor(result, key) + salt
 
     def kdf(self, mode, key_id, data):
@@ -699,15 +709,19 @@ class SimChip:
                 a = hmac.new(key, a, "sha256").digest()
                 result += hmac.new(key, a + message, "sha256").digest()
         else:
-            need(algorithm == 0x40 and details >> 24 == len(message), PARSE)
-            need(details & 7 == 2, PARSE)  # only messages from the input are simulated
+            need(algorithm == 0x40, PARSE)
+            need(details >> 24 == len(message) or not details & 3, PARSE)
+            if details & 7 == 0:  # the message is in a slot
+                message = self.use_key(details >> 8 & 15)[: details >> 24]
+            else:
+                need(details & 7 == 2, PARSE)  # not simulated: in TempKey, and for an IV
             result = hmac.new(key[:32], message, "sha256").digest()
         return self._store_kdf(target, key_id >> 8, result)
 
     def _store_kdf(self, target, slot, result):
-        if target == 0x10:
+        if target == 0x10 and not self.must_encrypt(10):
             return result
-        if target == 0x14:
+        if target in {0x10, 0x14}:
             return self._protect(result)
         if target == 0x08:
             need(slot <= 15 and self.slot_unlocked(slot))

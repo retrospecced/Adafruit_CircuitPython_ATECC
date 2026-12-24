@@ -10,7 +10,7 @@ chip, not only at what the library says.
 import unittest
 
 import sim_chip
-from common import SHARED_KEY, ChipTest, NewChipTest, make_settings
+from common import IO_KEY, PUBLIC_KEY, SHARED_KEY, ChipTest, NewChipTest, make_settings
 
 import adafruit_atecc.adafruit_atecc as base
 from adafruit_atecc.adafruit_atecc_commands import ATECCFull
@@ -219,6 +219,7 @@ class WriteTest(ChipTest):
         """The same if the chip counts the uses of every key (LimitedUse)."""
         for slot in range(16):
             self.sim.config[20 + 2 * slot] |= 0x20
+        self.sim.config[90:92] = b"\x06\x75"  # the chip encrypts every answer of ECDH and KDF
         self.atecc = ATECCFull(self.sim, allow_writes=False)
         self.every_command()
 
@@ -249,8 +250,10 @@ class WriteTest(ChipTest):
         for length in (0, 3, 20, 32, 64, 77, 83, 96, 128):
             self.sim.temp_key = sim_chip.TempKey(bytes(64), True)
             try:
+                if opcode == 0x56:  # for KDF, the data decide too
+                    self.atecc._check_allowed(opcode, mode, param_2, bytes(length))
                 self.sim.COMMANDS[opcode](self.sim, mode, param_2, bytes(length))
-            except sim_chip.Refused:
+            except (base.ATECCProtectionError, sim_chip.Refused):
                 pass
 
     def test_methods(self):
@@ -314,6 +317,49 @@ class WriteTest(ChipTest):
         atecc.hmac_sha256(14, b"x")
         self.assertEqual(self.sim.counters, [1, 0])
 
+    def test_limited_use_indirect(self):
+        """The IO protection key (slot 7), and a message for HKDF that is in a slot"""
+        self.sim.config[20 + 2 * 7] |= 0x20
+        self.assertEqual(base.key_slots(0x47, 0x03, 0xFFFF), 1 << 15)  # only HMAC has TempKey
+        for options, enabled in ((0x7006, True), (0x7506, True), (0x7504, False)):
+            self.sim.config[90:92] = options.to_bytes(2, "little")
+            atecc = ATECCFull(self.sim, allow_writes=False)
+            key = bytes(32)
+            public_key = atecc.temp_private_key()
+            refused = [
+                (atecc.verify_with_proof, key, bytes(64), PUBLIC_KEY, IO_KEY),
+                (atecc.ecdh, 0, public_key, 0x0F),
+                (atecc.ecdh_encrypted, 0, PUBLIC_KEY, IO_KEY),
+                (atecc.kdf_hkdf, b"x", base.TEMP_KEY, 0x14),
+                (atecc.kdf_hkdf, b"x", 4, 0x10),
+                (atecc.ecdh_temp_key, public_key),
+            ]
+            if not enabled:
+                refused = []
+            refused.append((atecc.kdf, 0x50, 0, 14 << 8 | 32 << 24))
+            for function, *arguments in refused:
+                with self.subTest(function.__name__, options=hex(options)):
+                    self.sim.log.clear()
+                    with self.assertRaises(base.ATECCProtectionError):
+                        function(*arguments)
+                    self.assertFalse({entry[0] for entry in self.sim.log} & {0x43, 0x45, 0x56})
+            if not enabled:
+                atecc.temp_private_key()
+                self.assertEqual(len(atecc.ecdh_temp_key(public_key)), 32)
+                self.assertEqual(len(atecc.kdf_hkdf(b"x", 4)), 32)
+            self.assertEqual(self.sim.counters, [0, 0])
+
+    def test_use_lock(self):
+        """CheckMac with the right key ends the transport lock in the configuration."""
+        self.sim.config[68] = 0x4A  # active, with key 4
+        atecc = ATECCFull(self.sim, allow_writes=False)
+        with self.assertRaises(base.ATECCProtectionError):
+            atecc.authorize(4, SHARED_KEY)
+        self.assertEqual(self.sim.config[68], 0x4A)
+        atecc.allow_writes = True
+        self.assertTrue(atecc.authorize(4, SHARED_KEY))
+        self.assertEqual(self.sim.config[68], 0x40)
+
     def test_limited_use_is_read_once(self):
         """The settings are read at the start and not between commands, if they are locked."""
         atecc = ATECCFull(self.sim, allow_writes=False)
@@ -329,6 +375,20 @@ class Write508Test(ChipTest):
     try_command = WriteTest.try_command
     stored = WriteTest.stored
     test_every_command = WriteTest.test_every_command_limited_use
+
+    def test_no_temp_key(self):
+        """An ATECC508A may take 0xFFFF for slot 15, whose key only works 128 times."""
+        self.sim.config[20 + 2 * 15] |= 0x20
+        atecc = ATECCFull(self.sim, allow_writes=False)
+        self.sim.log.clear()
+        for function, *arguments in (
+            (atecc.hmac_sha256, b"key", b"x"),
+            (atecc.pbkdf2_hmac_sha256, b"key", b"salt", 2),
+            (atecc.temp_private_key,),  # this could replace the key in slot 15
+        ):
+            with self.subTest(function.__name__), self.assertRaises(base.ATECCProtectionError):
+                function(*arguments)
+        self.assertFalse({entry[0] for entry in self.sim.log} & {0x40, 0x47})
 
 
 class ConfigChangeTest(NewChipTest):

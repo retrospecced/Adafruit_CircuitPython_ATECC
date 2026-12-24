@@ -4,7 +4,9 @@
 
 """
 Compares the simulated chip and the library with OpenSSL, a program that has nothing to do with
-them, for messages of many lengths. Skipped if there is no openssl on the computer.
+them, for messages of many lengths. Skipped if there is no openssl on the computer. The tests that
+need the commands ``kdf`` and ``mac`` are skipped if openssl does not have them (OpenSSL before 3.0,
+LibreSSL).
 """
 
 import base64
@@ -49,6 +51,13 @@ class OpensslTest(ChipTest):
         self.folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(self.folder.cleanup)
 
+    def needs(self, command):
+        """Skips a test only if openssl says that it doesn't know the command. Everything else that
+        goes wrong with it still fails."""
+        answer = subprocess.run([OPENSSL, command, "-help"], capture_output=True, check=False)
+        if b"invalid command" in answer.stderr.lower():
+            self.skipTest(f"needs 'openssl {command}' (OpenSSL 3.0 or newer)")
+
     def bytes(self, length):
         return bytes(self.random.getrandbits(8) for _ in range(length))
 
@@ -73,6 +82,7 @@ class OpensslTest(ChipTest):
         return openssl("kdf", "-binary", "-keylen", str(length), *parts, name)
 
     def test_kdf(self):
+        self.needs("kdf")
         for rounds in (1, 2, 20):
             password, salt = self.bytes(32), self.bytes(40)
             wanted = self.kdf(
@@ -112,30 +122,38 @@ class OpensslTest(ChipTest):
             message = message[:-5]
             wanted = openssl("enc", "-aes-128-ctr", *options, data=message)
             self.assertEqual(aes.ctr(iv, message), wanted)
+
+    def test_cmac(self):
+        self.needs("mac")
+        for length in (11, 43):
+            key, message = self.bytes(16), self.bytes(length)
             options = "-cipher", "AES-128-CBC", "-macopt", "hexkey:" + key.hex(), "-binary"
             path = self.file("message", message)
             wanted = openssl("mac", *options, "-in", path, "CMAC")
-            self.assertEqual(aes.cmac(message), wanted)
+            self.assertEqual(AES(self.atecc, key).cmac(message), wanted)
 
     def test_ecc(self):
         private = self.file("a.der", P256_PRIVATE + PRIVATE_KEY + P256_REST + PUBLIC_KEY)
         public = self.file("a.pub", P256_PUBLIC + PUBLIC_KEY)
         message = self.file("message", b"message")
+        der = "-keyform", "DER"  # before OpenSSL 3.0 the default is PEM
         # OpenSSL checks a signature of the chip
         self.atecc.sha_start()
         digest = self.atecc.sha_digest(b"message")
         signature = self.file("sig", der_signature(self.atecc.sign(1)))
-        answer = openssl("dgst", "-sha256", "-verify", public, "-signature", signature, message)
+        options = "-verify", public, "-signature", signature
+        answer = openssl("dgst", "-sha256", *der, *options, message)
         self.assertIn(b"Verified OK", answer)
         # the chip checks a signature of OpenSSL
-        signature = openssl("dgst", "-sha256", "-sign", private, message)
+        signature = openssl("dgst", "-sha256", *der, "-sign", private, message)
         numbers = openssl("asn1parse", "-inform", "DER", data=signature)
         r, s = (int(n, 16) for n in re.findall(rb"INTEGER\s*:([0-9A-F]+)", numbers))
         self.assertTrue(self.atecc.verify(digest, ref.to_bytes(r, s), PUBLIC_KEY))
         # both calculate the same shared secret
         self.atecc.gen_key(bytearray(64), 0, True)
         own = self.file("chip.pub", P256_PUBLIC + self.atecc.gen_key(bytearray(64), 0))
-        secret = openssl("pkeyutl", "-derive", "-inkey", private, "-peerkey", own)
+        options = "-inkey", private, "-peerform", "DER", "-peerkey", own
+        secret = openssl("pkeyutl", "-derive", *der, *options)
         self.assertEqual(self.atecc.ecdh(0, PUBLIC_KEY), secret)
 
     def test_csr(self):

@@ -355,9 +355,12 @@ class ATECCFull(ATECC):
     def sha_public_key(self, slot: int):
         """
         Appends the 64 bytes of the public key in a slot to the message of `sha_update`. This
-        is for certificates; see `validate_certificate_key`.
+        is for certificates; see `validate_certificate_key`. An ATECC508 only takes whole
+        blocks: there, the message before the key must have a multiple of 64 bytes.
         """
         check_slot(slot)
+        if self._sha_rest and self._is_508:
+            raise ValueError("An ATECC508 needs a multiple of 64 bytes before the public key")
         rest, self._sha_rest = self._sha_rest, b""
         if rest:
             self.execute(OP_SHA, 0x01, len(rest), rest)

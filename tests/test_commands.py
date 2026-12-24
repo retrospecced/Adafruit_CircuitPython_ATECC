@@ -316,6 +316,30 @@ class ShaTest(ChipTest):
         self.assertEqual(self.atecc.sha_digest(), wanted)
 
 
+class Sha508Test(ChipTest):
+    is_508 = True
+
+    def test_public_key(self):
+        before = b"before".ljust(64, b".")
+        self.atecc.sha_start()
+        self.atecc.sha_update(before[:6])
+        self.sim.log.clear()
+        with self.assertRaises(ValueError):
+            self.atecc.sha_public_key(12)
+        self.assertEqual(self.sim.log, [])  # nothing was sent, so nothing is lost
+        self.atecc.sha_update(before[6:])
+        self.atecc.sha_public_key(12)
+        self.atecc.sha_update(b"after")
+        wanted = hashlib.sha256(before + PUBLIC_KEY + b"after").digest()
+        self.assertEqual(self.atecc.sha_digest(), wanted)
+
+    def test_refused(self):
+        """An error ends the calculation, so that there is no digest of half a message."""
+        self.atecc.sha_start()
+        self.assert_refused(0x03, self.atecc.execute, 0x47, 0x01, 6, b"before")
+        self.assert_refused(0x0F, self.atecc.sha_digest, b"after")
+
+
 class SignatureTest(ChipTest):
     def test_verify_vectors(self):
         for message, public_key, signature, is_valid in vectors.ECDSA_P256:

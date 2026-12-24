@@ -21,7 +21,8 @@ expected results come from somewhere else:
 * published test vectors of NIST and of RFC 4231, 5869, 6979 and 7914 (``vectors.py``)
 * Microchip's CryptoAuthLib, for the messages of the commands with a shared secret
   (``host_vectors.py``)
-* OpenSSL, if it is installed (``test_openssl.py``), and Python's ``hashlib`` and ``hmac``
+* OpenSSL, if it is installed (``test_openssl.py``; two of the tests need version 3.0), and Python's
+  ``hashlib`` and ``hmac``
 
 ``on_chip.py`` runs on a CircuitPython board with a real chip. It changes nothing in the chip: a
 guard of its own only lets commands through that read, or that calculate in RAM.
@@ -69,8 +70,10 @@ Not sure:
   chip refuses to lock, and nothing is lost.
 * GenDig zone 5 with a slot that is locked individually. With a slot that is not locked, the
   formula fits the real chip.
-* Whether the chip also counts when it uses the IO protection key and that key has LimitedUse. The
-  library does not stop this with ``allow_writes=False``.
+* Whether the chip also counts when it uses the IO protection key, or a message for HKDF that is
+  stored in a slot, and that slot has LimitedUse. The library assumes that it does, and refuses this
+  with ``allow_writes=False``. The same goes for key number 0xFFFF on an ATECC508A, which has no
+  TempKey for these commands: the chip could take it for slot 15.
 * SelfTest reports failed tests in the same byte as errors. The answers 0x03 and 0x0F could be
   either.
 

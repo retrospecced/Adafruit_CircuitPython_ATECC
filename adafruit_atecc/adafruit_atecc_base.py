@@ -63,6 +63,8 @@ _OP_WRITE = const(0x12)
 TEMP_KEY = const(0xFFFF)
 """Use this instead of a slot number for the key that is in the chip's RAM (TempKey)."""
 
+_IO_KEY = const(0x10000)  # a bit for the IO protection key, next to those of the 16 slots
+
 # Commands that never change anything stored in the chip, whatever their parameters are
 _NEVER_STORE = (
     _OP_READ,
@@ -171,33 +173,43 @@ def changes_chip(opcode: int, param_1: int, param_2: int) -> bool:
     return True
 
 
-def key_slots(opcode: int, param_1: int, param_2: int) -> int:
+def key_slots(opcode: int, param_1: int, param_2: int, data: bytes = b"") -> int:
     """
-    The slots whose keys a command can use, one bit for each slot. This is only meant for the
-    commands that `changes_chip` lets through.
+    The slots whose keys a command can use, one bit for each slot, and bit 16 for the IO
+    protection key, whose slot is in ChipOptions. This is only meant for the commands that
+    `changes_chip` lets through.
     """
     if opcode == _OP_SECURE_BOOT:
-        return 0xFFFF  # the number of the slot is in the configuration zone
+        return 0x1FFFF  # the numbers of the slots are in the configuration zone
     kind = param_1 & 0x07
+    more = 0
     if opcode in {_OP_MAC, _OP_CHECK_MAC, _OP_AES}:
         used = not kind & 0x02
     elif opcode == _OP_ECDH:
         used = not kind & 0x01
+        if param_1 & 0x0C == 0x0C:  # ChipOptions can encrypt the answer, whatever the mode is
+            more = _IO_KEY
     elif opcode == _OP_KDF:
         used = kind & 0x03 == 0x02
+        if param_1 & 0x10:  # the same
+            more = _IO_KEY
+        if param_1 & 0x60 == 0x40 and len(data) > 1 and not data[0] & 0x03:
+            more |= 1 << (data[1] & 0x0F)  # HKDF of a message that is in a slot
     elif opcode == _OP_GEN_DIG:
         used = kind == 0x02
     elif opcode == _OP_SHA:  # HMAC start, and the public key in a slot
-        used = kind in {0x03, 0x04}
+        used = kind == 0x03 or (kind == 0x04 and param_2 != TEMP_KEY)
     elif opcode == _OP_VERIFY:
         used = kind != 0x02
+        if param_1 & 0x80:  # the answer comes with a MAC
+            more = _IO_KEY
     elif opcode == _OP_GEN_KEY:  # the digest of the public key in a slot
         used = param_1 & 0x10
     else:
         used = opcode in {_OP_HMAC, _OP_SIGN}
-    if not used or (param_2 == TEMP_KEY and opcode in {_OP_SHA, _OP_AES}):
-        return 0
-    return 1 << (param_2 & 0x0F)  # the chip ignores the other bits
+    if not used or (param_2 == TEMP_KEY and opcode == _OP_AES):
+        return more
+    return more | 1 << (param_2 & 0x0F)  # the chip ignores the other bits
 
 
 def locks_chip(opcode: int, param_1: int, param_2: int, data: bytes = b"") -> bool:
@@ -252,6 +264,7 @@ class ATECCBase:
         self.allow_writes = allow_writes
         self.allow_locks = allow_locks
         self.awake_blocks = 0  # how many `awake` blocks are active
+        self._is_508 = False  # not known yet
         self._limited = None  # what _limited_slots returns, once it can't change any more
         self._sha_rest = b""  # message bytes that do not fill a block of 64 yet
         self._i2cbuf = bytearray(1)
@@ -368,17 +381,20 @@ class ATECCBase:
             raise ATECCProtectionError("This is PERMANENT. Set allow_locks = True to do it.")
         if self.allow_writes is True:
             return
+        if self._is_508:  # 0xFFFF is not TempKey there; the chip may take it for slot 15
+            param_2 &= 0x7FFF
         if changes_chip(opcode, param_1, param_2):
             raise ATECCProtectionError("This changes the chip, but allow_writes is off.")
         if self._limited != 0:  # 0 = no such keys, and that is locked
-            used = key_slots(opcode, param_1, param_2)
+            used = key_slots(opcode, param_1, param_2, data)
             if used and used & self._limited_slots():
-                raise ATECCProtectionError("The chip counts this, but allow_writes is off.")
+                raise ATECCProtectionError("Using this key changes the chip: allow_writes is off.")
 
     def _limited_slots(self) -> int:
         """
-        One bit for every slot with LimitedUse in its SlotConfig. Every use of such a key counts
-        on counter 0, or for slot 15 of an ATECC508 clears a bit in LastKeyUse.
+        One bit for every slot whose key changes the chip when it is used, and bit 16 if it is
+        the IO protection key. With LimitedUse in SlotConfig, every use counts on counter 0, or
+        for slot 15 of an ATECC508 clears a bit in LastKeyUse. The key of UseLock ends that lock.
         """
         if self._limited is not None:
             return self._limited
@@ -387,6 +403,10 @@ class ATECCBase:
         for slot in range(16):
             if config[20 + 2 * slot] & 0x20:
                 limited |= 1 << slot
+        if not self._is_508 and config[68] & 0x0F == 0x0A:  # UseLock is active
+            limited |= 1 << (config[68] >> 4)
+        if config[90] & 0x02 and limited >> (config[91] >> 4) & 1:  # ChipOptions
+            limited |= _IO_KEY
         if config[87] != 0x55:  # locked: SlotConfig stays like this forever
             self._limited = limited
         return limited
@@ -558,11 +578,13 @@ class ATECCBase:
         """
         if rounds < 1:  # the loop would return 32 zero bytes
             raise ValueError("The rounds must be at least 1")
+        # Not in the loop: there, CircuitPython takes 1.5 for 2 and NaN for 0, without an error
+        steps = range(rounds)
         for attempt in range(3):
             try:
                 message = bytes(salt) + b"\x00\x00\x00\x01"
                 total = 0
-                for _ in range(rounds):
+                for _ in steps:
                     message = self.hmac_sha256(key, message)
                     total ^= int.from_bytes(message, "big")
                 return total.to_bytes(32, "big")

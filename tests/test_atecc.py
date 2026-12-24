@@ -198,6 +198,10 @@ class ShaTest(ChipTest):
         for rounds in (0, -1):
             with self.assertRaises(ValueError):
                 self.atecc.pbkdf2_hmac_sha256(4, b"salt", rounds)
+        # (only CircuitPython needs a check of its own for these, see on_chip.py)
+        for rounds in (1.5, float("nan"), "5", None):
+            with self.assertRaises(TypeError):
+                self.atecc.pbkdf2_hmac_sha256(4, b"salt", rounds)
         self.assertEqual(self.sim.log, [])  # the chip was not asked
 
     def test_pbkdf2_does_not_repeat_what_is_forbidden(self):

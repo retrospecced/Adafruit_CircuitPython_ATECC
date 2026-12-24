@@ -152,6 +152,12 @@ stopped(ATECCProtectionError, "HMAC with a key that counts", atecc.hmac_sha256, 
 stopped(ATECCProtectionError, "MAC with a key that counts", atecc.mac, 0, 14, bytes(32))
 stopped(ATECCProtectionError, "GenDig with a key that counts", atecc.gen_dig, 2, 14)
 test("HMAC with a key from outside", 32, lambda: len(atecc.hmac_sha256(b"key", b"x")))
+atecc._limited = 1 << 16  # as if the IO protection key had LimitedUse
+stopped(ATECCProtectionError, "ECDH with the IO protection key", atecc.ecdh, 0, bytes(64), 0x0F)
+stopped(ATECCProtectionError, "Verify with the IO protection key", atecc.execute, 0x45, 0x82, 4)
+stopped(ATECCProtectionError, "KDF with the IO key", atecc.kdf_hkdf, b"x", TEMP_KEY, 0x14)
+atecc._limited = 1 << 14
+stopped(ATECCProtectionError, "HKDF of a message that counts", atecc.kdf, 0x50, 0, 14 << 8)
 atecc._limited = limited
 
 test("version", 0x60, lambda: atecc.version() >> 8)
@@ -182,6 +188,12 @@ test("SHA-256, 1000 bytes", A1000_SHA, sha, b"a" * 1000, 99)
 atecc.sha_start()
 test("SHA update with 5 bytes", b"\x00", atecc.execute, 0x47, 0x01, 5, TEXT[:5])
 test("SHA digest after that", TEXT_SHA, atecc.execute, 0x47, 0x02, 34, TEXT[5:], 32)
+atecc._is_508 = True  # the check for an ATECC508A: nothing is sent, and nothing is lost
+atecc.sha_start()
+atecc.sha_update(TEXT[:5])
+stopped(ValueError, "SHA of a public key after 5 bytes (508)", atecc.sha_public_key, 12)
+atecc._is_508 = False
+test("SHA digest, nothing was lost", TEXT_SHA, atecc.sha_digest, TEXT[5:])
 atecc.sha_start()
 atecc.sha_update(b"a" * 64)
 try:
@@ -205,6 +217,8 @@ test("PBKDF2", KEY, atecc.pbkdf2_hmac_sha256, b"passwd", b"salt", 1)
 KEY = H("92df5c4cd7d900ab0b42336ea617caa1d3440cb93b8e8fb03fe3b31781c723cc")
 test("PBKDF2, 3 rounds", KEY, atecc.pbkdf2_hmac_sha256, b"passwd", b"salt", 3)
 stopped(ValueError, "PBKDF2 without rounds", atecc.pbkdf2_hmac_sha256, b"passwd", b"salt", 0)
+for ROUNDS in (1.5, float("nan")):  # with NaN, a "for" loop of CircuitPython never runs
+    stopped(TypeError, f"PBKDF2, {ROUNDS} rounds", atecc.pbkdf2_hmac_sha256, b"k", b"s", ROUNDS)
 
 # ---- TempKey: adafruit_atecc_host, which was compared with CryptoAuthLib ----
 
