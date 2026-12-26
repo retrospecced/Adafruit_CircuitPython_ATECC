@@ -14,6 +14,7 @@ import sim_chip
 from common import IO_KEY, PUBLIC_KEY, SHARED_KEY, ChipTest, NewChipTest, make_settings
 
 import adafruit_atecc.adafruit_atecc as base
+from adafruit_atecc import adafruit_atecc_host as host
 from adafruit_atecc.adafruit_atecc_commands import ATECCFull
 
 READ, LOCK, UPDATE_EXTRA, SHA = 0x02, 0x17, 0x20, 0x47
@@ -195,6 +196,22 @@ class LockTest(NewChipTest):
             lambda atecc: atecc.execute(LOCK | 0x100, 0x80),
         ):
             self.assertEqual(self.lock_and_use_a_key(lock), [SHA, SHA])
+
+    def test_temp_key_survives_the_lock(self):
+        """Reading erases TempKey in an ATECC508A, so nothing is read there after the lock."""
+        key, challenge = bytes(range(32)), b"c" * 32
+        for is_508, sent in ((False, [LOCK] + [READ] * 4), (True, [LOCK])):
+            with self.subTest(is_508=is_508):
+                sim = sim_chip.SimChip(is_508)
+                atecc = ATECCFull(sim, allow_locks=True)
+                serial = atecc.serial_bytes
+                atecc.set_temp_key(key)
+                sim.log.clear()
+                atecc.execute(LOCK, 0x80)
+                self.assertTrue(sim.config_locked)
+                self.assertEqual([entry[0] for entry in sim.log], sent)
+                wanted = host.mac(serial, 0x06, 0, key, challenge)
+                self.assertEqual(atecc.mac(0x06, 0, challenge), wanted)
 
     def test_reading_after_the_lock_fails(self):
         """The lock worked, so there is no error. The settings are read when a key is used."""

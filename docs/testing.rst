@@ -103,8 +103,9 @@ Not sure:
   ``CIRCUITPY_PYSTACK_SIZE`` in ``settings.toml`` does not change it. The tests on a PC do not notice
   when it is full. With ``allow_writes=False``, using a key needs most of it if the library has to
   read the settings first. After the configuration zone is locked it does that only once: in the
-  constructor, or right after the lock. So give ``allow_writes=False`` to the constructor, instead
-  of setting it in the middle of a program.
+  constructor, or right after the lock. (Not after the lock of an ATECC508A, where reading erases
+  TempKey: there it is when a key is used for the first time.) So give ``allow_writes=False`` to the
+  constructor, instead of setting it in the middle of a program.
 
 Not included:
 
