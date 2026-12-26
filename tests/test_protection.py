@@ -7,6 +7,7 @@ Nothing may be locked by accident. Every test here looks at what arrives at the 
 chip, not only at what the library says.
 """
 
+import hmac
 import unittest
 
 import sim_chip
@@ -15,7 +16,7 @@ from common import IO_KEY, PUBLIC_KEY, SHARED_KEY, ChipTest, NewChipTest, make_s
 import adafruit_atecc.adafruit_atecc as base
 from adafruit_atecc.adafruit_atecc_commands import ATECCFull
 
-LOCK, UPDATE_EXTRA = 0x17, 0x20
+READ, LOCK, UPDATE_EXTRA, SHA = 0x02, 0x17, 0x20, 0x47
 
 
 class LockTest(NewChipTest):
@@ -158,6 +159,59 @@ class LockTest(NewChipTest):
         self.atecc.lock_config(settings)
         self.sim.config[60] ^= 1
         self.assertEqual(self.atecc.config_differences(settings), [])
+
+    def lock_and_use_a_key(self, lock):
+        """
+        Locks a new chip while allow_writes is on, then uses a key with allow_writes off. Returns
+        the opcodes that the chip got for using the key.
+        """
+        self.setUp()
+        atecc = ATECCFull(self.sim, allow_writes=False)
+        self.assertIsNone(atecc._limited)  # the settings can still change
+        atecc.allow_writes = atecc.allow_locks = True
+        atecc.write_config(make_settings(self.sim))
+        lock(atecc)
+        atecc.write_slot(4, SHARED_KEY)
+        atecc.lock(1)
+        atecc.allow_writes = atecc.allow_locks = False
+        self.sim.log.clear()
+        mac = atecc.hmac_sha256(4, b"x")
+        self.assertEqual(mac, hmac.new(SHARED_KEY, b"x", "sha256").digest())
+        with self.assertRaises(base.ATECCProtectionError):
+            atecc.hmac_sha256(14, b"x")
+        self.assertEqual(atecc._limited, 1 << 14)
+        self.assertEqual(self.sim.counters, [0, 0])
+        return [entry[0] for entry in self.sim.log]
+
+    def test_settings_are_read_after_the_lock(self):
+        """
+        Not in the middle of the next command: there, CircuitPython's stack for calls can be too
+        short for it.
+        """
+        for lock in (
+            lambda atecc: atecc.lock(0),
+            lambda atecc: atecc.lock_config(self.sim.config),
+            lambda atecc: atecc.execute(LOCK, 0x00, sim_chip.crc16(self.sim.config)),
+            lambda atecc: atecc.execute(LOCK | 0x100, 0x80),
+        ):
+            self.assertEqual(self.lock_and_use_a_key(lock), [SHA, SHA])
+
+    def test_reading_after_the_lock_fails(self):
+        """The lock worked, so there is no error. The settings are read when a key is used."""
+
+        def lock(atecc):
+            read_command = self.sim.COMMANDS[READ]
+
+            def no_read(*_):
+                raise sim_chip.Refused(0x0F)
+
+            self.sim.COMMANDS = {**self.sim.COMMANDS, READ: no_read}
+            self.assertEqual(atecc.execute(LOCK, 0x80), b"\x00")
+            self.sim.COMMANDS = {**self.sim.COMMANDS, READ: read_command}
+            self.assertTrue(self.sim.config_locked)
+            self.assertIsNone(atecc._limited)
+
+        self.assertEqual(self.lock_and_use_a_key(lock), [READ] * 4 + [SHA, SHA])
 
     def test_write_config_is_checked(self):
         settings = make_settings(self.sim)
