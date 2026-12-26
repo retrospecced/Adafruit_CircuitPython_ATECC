@@ -47,17 +47,36 @@ An ATECC608B (revision 0x6003) **with nothing locked** gave the expected results
 Refused with 0x0F before the lock: KDF, GenDig with the configuration zone, and everything that
 uses a slot.
 
+An ATECC608B with **everything locked** (the same revision) gave the expected results for all of
+that, and also for:
+
+* KDF with a key in TempKey: HKDF and PRF
+* GenDig with the configuration zone
+* HMAC and PBKDF2 with keys in slots
+* Random, GenKey into TempKey, and ECDH with that key: now they are different every time
+* what the chip has to refuse, with 0x0F: reading secret slots, and MAC, HMAC, CheckMac, GenDig, KDF
+  and AES with slots that need the Persistent Latch while it is not set
+
+It refused KDF with AES with 0x03. Its ChipOptions do not switch that on, which is probably the
+reason.
+
+While it was set up, these commands worked on it, sent with ``execute``: writing the configuration,
+locking it with its checksum, writing slots, locking the data zone without a checksum, CheckMac with
+a key in a slot, and setting the Persistent Latch.
+
 Outstanding
 -----------
 
 These work with the simulated chip, but **no real chip has run them yet**, because they need a
 locked configuration zone, change the chip, or need an ATECC508A:
 
-* reading and writing slots and OTP, with and without encryption; PrivWrite; DeriveKey
-* GenKey, Sign, ECDH, HMAC, MAC, CheckMac and AES with keys in slots; ``authorize``
-* KDF, SecureBoot, setting the Persistent Latch, Verify with stored keys, (in)validating keys
+* reading and writing OTP; reading and writing slots with encryption; PrivWrite; DeriveKey
+* GenKey, Sign, ECDH, MAC and AES with keys in slots; ``authorize``
+* KDF with AES, SecureBoot, Verify with stored keys, (in)validating keys
 * answers that are protected with the IO protection key
-* locking of any kind, UpdateExtra, and counting, also the counting of keys with LimitedUse
+* the methods that write or lock something. (The commands of ``write_config``, ``lock_config``,
+  ``lock`` and ``write_slot`` were tested with ``execute``, see above.)
+* locking single slots, UpdateExtra, and counting, also the counting of keys with LimitedUse
 * everything on an ATECC508A, including its HMAC command
 
 Not sure:
@@ -77,6 +96,16 @@ Not sure:
   TempKey for these commands: the chip could take it for slot 15.
 * SelfTest reports failed tests in the same byte as errors. The answers 0x03 and 0x0F could be
   either.
+
+"pystack exhausted":
+
+* CircuitPython has a separate, small stack for calls of Python functions: 1536 or 2048 bytes, if
+  ``CIRCUITPY_PYSTACK_SIZE`` in ``settings.toml`` does not change it. The tests on a PC do not notice
+  when it is full. With ``allow_writes=False``, using a key needs most of it if the library has to
+  read the settings first. After the configuration zone is locked it does that only once: in the
+  constructor, or right after the lock. (Not after the lock of an ATECC508A, where reading erases
+  TempKey: there it is when a key is used for the first time.) So give ``allow_writes=False`` to the
+  constructor, instead of setting it in the middle of a program.
 
 Not included:
 

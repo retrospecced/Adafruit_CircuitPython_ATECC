@@ -372,6 +372,15 @@ class ATECCBase:
             raise ATECCError(f"The ATECC refused: error 0x{response[1]:02x}", response[1])
         if count - 3 not in sizes:
             raise ATECCError(f"The ATECC sent {count - 3} bytes, which was not expected")
+        if opcode & 0xFF == _OP_LOCK and param_1 & 0x03 == 0 and not self._is_508:
+            # The configuration zone is locked, so SlotConfig is final. Read it now, as in __init__,
+            # not in the middle of the next command that uses a key: with so many calls inside each
+            # other, CircuitPython's small stack for them can run out ("pystack exhausted").
+            # Not in an ATECC508A: reading erases TempKey, which the next command may need
+            try:
+                self._limited_slots()
+            except ATECCError:  # but the lock worked; the next use of a key tries it again
+                pass
         return response[1 : count - 2]
 
     def _check_allowed(self, opcode: int, param_1: int, param_2: int, data: bytes = b""):
@@ -398,7 +407,9 @@ class ATECCBase:
         """
         if self._limited is not None:
             return self._limited
-        config = self.read_config()  # (this uses no key, so it does not come back here)
+        config = bytearray()
+        for address in range(0, 32, 8):  # not read_config: this can be deep inside other calls
+            config += self.execute(_OP_READ, 0x80, address, size=32)  # (this uses no key)
         limited = 0
         for slot in range(16):
             if config[20 + 2 * slot] & 0x20:
